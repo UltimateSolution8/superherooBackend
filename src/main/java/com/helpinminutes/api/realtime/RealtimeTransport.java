@@ -31,6 +31,7 @@ public class RealtimeTransport {
     this.objectMapper = objectMapper;
     this.props = props;
     this.http = HttpClient.newBuilder()
+        .version(HttpClient.Version.HTTP_1_1)
         .connectTimeout(Duration.ofMillis(Math.max(200, props.realtime().publishHttpTimeoutMs())))
         .build();
   }

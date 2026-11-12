@@ -51,7 +51,13 @@ public class CacheConfig {
    * views". SCAN with a cursor costs more round trips and no blocking.
    */
   @Bean
-  public RedisCacheManager cacheManager(RedisConnectionFactory connectionFactory, ObjectMapper objectMapper) {
+  public RedisCacheManager cacheManager(RedisConnectionFactory connectionFactory) {
+    GenericJackson2JsonRedisSerializer serializer = new GenericJackson2JsonRedisSerializer();
+    serializer.configure(mapper -> {
+      mapper.registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule());
+      mapper.disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+    });
+
     RedisCacheConfiguration base = RedisCacheConfiguration.defaultCacheConfig()
         // Namespaced so cache entries are distinguishable from presence, OTP and
         // rate-limit keys in the same Redis instance.
@@ -59,8 +65,7 @@ public class CacheConfig {
         // A null is usually "not found", which is exactly the answer that should
         // be re-checked rather than remembered.
         .disableCachingNullValues()
-        .serializeValuesWith(SerializationPair.fromSerializer(
-            new GenericJackson2JsonRedisSerializer(objectMapper)))
+        .serializeValuesWith(SerializationPair.fromSerializer(serializer))
         .entryTtl(Duration.ofMinutes(5));
 
     Map<String, RedisCacheConfiguration> perCache = new HashMap<>();
