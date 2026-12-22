@@ -19,7 +19,7 @@
 
 1. Dispatch the booking without online checkout.
 2. After completion, the citizen can pay online or directly using cash/UPI.
-3. The assigned partner confirms direct cash/UPI receipt. Confirmation is idempotent and creates a real payment ledger row.
+3. The assigned partner confirms direct cash/UPI receipt. Confirmation is idempotent and posts the payment and corresponding earnings, direct collection and commission in one transaction. Service completion alone is not proof of collection.
 
 ## Crew and mediator rules
 

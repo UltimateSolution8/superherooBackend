@@ -32,6 +32,7 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
@@ -62,6 +63,11 @@ public class SupportService {
 
   @Transactional
   public TicketDetailResponse createTicket(UUID userId, UserRole role, CreateTicketRequest req) {
+    if (req.category() == SupportTicketCategory.ACCOUNT_DELETION) {
+      users.findByIdForUpdate(userId).orElseThrow(() -> new NotFoundException("Account not found"));
+      var existing = deletionRequest(userId);
+      if (existing.isPresent()) return getMyTicket(userId, existing.get().id());
+    }
     SupportTicketEntity t = new SupportTicketEntity();
     t.setCreatedByUserId(userId);
     t.setRole(role);
@@ -84,6 +90,13 @@ public class SupportService {
 
     maybeAutoReply(t);
     return getMyTicket(userId, t.getId());
+  }
+
+  public record DeletionRequest(UUID id, Instant requestedAt) {}
+
+  public Optional<DeletionRequest> deletionRequest(UUID userId) {
+    return tickets.findFirstByCreatedByUserIdAndCategoryOrderByCreatedAtDesc(userId, SupportTicketCategory.ACCOUNT_DELETION)
+        .map(ticket -> new DeletionRequest(ticket.getId(), ticket.getCreatedAt()));
   }
 
   public List<TicketResponse> listMyTickets(UUID userId) {

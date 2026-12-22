@@ -8,6 +8,7 @@ import com.helpinminutes.api.errors.ConflictException;
 import com.helpinminutes.api.errors.ForbiddenException;
 import com.helpinminutes.api.errors.NotFoundException;
 import com.helpinminutes.api.helpers.presence.HelperPresenceService;
+import com.helpinminutes.api.users.model.UserStatus;
 import com.helpinminutes.api.matching.MatchingService;
 import com.helpinminutes.api.notifications.service.NotificationQueueService;
 import com.helpinminutes.api.notifications.service.PushNotificationService;
@@ -63,6 +64,15 @@ public class TaskService {
       TaskStatus.ASSIGNED,
       TaskStatus.ARRIVED,
       TaskStatus.STARTED);
+
+  /**
+   * Rows the pull feed reads before distance filtering, and how many it returns.
+   *
+   * <p>The scan limit has to exceed the return limit because the bounding-box query
+   * is a superset of the circle — the corners get discarded.
+   */
+  private static final int PULL_FEED_SCAN_LIMIT = 300;
+  private static final int PULL_FEED_RETURN_LIMIT = 60;
   private final TaskRepository tasks;
   private final TaskOfferRepository offers;
   private final MatchingService matching;
@@ -84,6 +94,68 @@ public class TaskService {
   private final PaymentLifecycleService paymentLifecycle;
   private final org.springframework.context.ApplicationEventPublisher eventPublisher;
   private final com.helpinminutes.api.moderation.service.AiTaskModerationService aiTaskModeration;
+
+  /**
+   * Injected by field rather than constructor only because this class already has
+   * a 22-argument constructor plus a legacy overload used by tests. Optional: when
+   * absent (direct construction in a unit test) {@link #dispatchAsync} falls back
+   * to running inline, which keeps test behaviour deterministic.
+   */
+  @org.springframework.beans.factory.annotation.Autowired(required = false)
+  @org.springframework.beans.factory.annotation.Qualifier("realtimeDispatchExecutor")
+  private java.util.concurrent.Executor dispatchExecutor;
+
+  /**
+   * Routing provider, for the ETAs on the pull feed. Field-injected for the same
+   * reason as {@link #dispatchExecutor}: the constructor is already at 22 arguments
+   * with a legacy overload the tests use. Absent in unit tests, where the feed
+   * simply omits ETA rather than failing.
+   */
+  @org.springframework.beans.factory.annotation.Autowired(required = false)
+  private com.helpinminutes.api.geo.GeoProviderChain geo;
+
+  /**
+   * Books the partner's earning and the platform's commission on completion.
+   *
+   * Field-injected for the same reason as the two above. Absent in the unit tests
+   * that construct this class directly, where the ledger is not what is under test —
+   * the null check below is what makes that safe rather than a silent NPE inside a
+   * status transition.
+   */
+  @org.springframework.beans.factory.annotation.Autowired(required = false)
+  private com.helpinminutes.api.payments.service.LedgerService ledger;
+
+  /**
+   * Fire-and-forget side effects (realtime publish, push notification) that must
+   * not extend the request. Explicitly not {@code CompletableFuture.runAsync}:
+   * that lands on the common ForkJoinPool, sized {@code availableProcessors() - 1}
+   * — one thread on 2 vCPU — and these bodies do blocking HTTP and JDBC, so they
+   * serialise behind each other.
+   */
+  private void dispatchAsync(Runnable body) {
+    java.util.concurrent.Executor executor = this.dispatchExecutor;
+    if (executor == null) {
+      body.run();
+      return;
+    }
+    executor.execute(body);
+  }
+
+  /** Runs a side effect only after the surrounding database commit is visible. */
+  private void afterCommitAsync(Runnable body) {
+    if (org.springframework.transaction.support.TransactionSynchronizationManager
+        .isActualTransactionActive()) {
+      org.springframework.transaction.support.TransactionSynchronizationManager
+          .registerSynchronization(new org.springframework.transaction.support.TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+              dispatchAsync(body);
+            }
+          });
+      return;
+    }
+    dispatchAsync(body);
+  }
 
   public TaskService(
       TaskRepository tasks,
@@ -159,9 +231,9 @@ public class TaskService {
     UserEntity buyer = users.findById(buyerId)
         .orElseThrow(() -> new ForbiddenException("Buyer not found"));
     requireVerifiedEmailForLaunchAction(buyer);
-    if (!ServiceArea.isWithinHyderabad(req.lat(), req.lng())) {
+    if (!ServiceArea.isWithinServiceArea(req.lat(), req.lng())) {
       throw new BadRequestException(
-          "Superherooo is currently available in Hyderabad only. Pick a location within the city to book.");
+          "Superherooo is currently available in Hyderabad and Bangalore only. Pick a location within these cities to book.");
     }
 
     LocalTime time;
@@ -300,13 +372,38 @@ public class TaskService {
 
       bookingBatches.save(batch);
 
-      try {
-        realtime.publish("mediator.job_pending_audit", java.util.Map.of(
+      realtime.publish("mediator.job_pending_audit", java.util.Map.of(
             "batchId", batch.getId().toString(),
             "buyerId", rec.getBuyerId().toString(),
             "helperCount", rec.getHelperCount()
         ));
-      } catch (Exception ignored) {}
+    }
+  }
+
+  /**
+   * Minimum useful title and description, mirrored from the app.
+   *
+   * <p>The app has enforced 3 and 10 characters since it shipped; the server did
+   * not, so anything that was not the app could book "a" / "b" and a partner would
+   * arrive at a job with no idea what it was. Hiding a rule in the client is
+   * presentation, not enforcement.
+   *
+   * <p>Deliberately generous. This is a floor against a task nobody can act on, not
+   * a quality bar — the AI moderation pass is what judges content.
+   */
+  static final int MIN_TITLE_CHARS = 3;
+  static final int MIN_DESCRIPTION_CHARS = 10;
+
+  /** Package-private so the rule can be tested without standing up the whole service. */
+  static void requireUsableDetails(String title, String description) {
+    if (title == null || title.trim().length() < MIN_TITLE_CHARS) {
+      throw new BadRequestException(
+          "Give the task a name of at least " + MIN_TITLE_CHARS + " characters.");
+    }
+    if (description == null || description.trim().length() < MIN_DESCRIPTION_CHARS) {
+      throw new BadRequestException(
+          "Describe the task in at least " + MIN_DESCRIPTION_CHARS + " characters so a partner "
+              + "knows what they are accepting.");
     }
   }
 
@@ -320,10 +417,11 @@ public class TaskService {
     TaskCreateOptions resolvedOptions = options == null ? TaskCreateOptions.defaultOptions() : options;
     UserEntity buyer = users.findById(buyerId)
         .orElseThrow(() -> new ForbiddenException("Buyer not found"));
-    if (!ServiceArea.isWithinHyderabad(req.lat(), req.lng())) {
+    if (!ServiceArea.isWithinServiceArea(req.lat(), req.lng())) {
       throw new BadRequestException(
-          "Superherooo is currently available in Hyderabad only. Pick a location within the city to book.");
+          "Superherooo is currently available in Hyderabad and Bangalore only. Pick a location within these cities to book.");
     }
+    requireUsableDetails(req.title(), req.description());
     // Safety check will run via AI moderation rather than throwing BadRequestException immediately
 
     TaskEntity task = new TaskEntity();
@@ -361,38 +459,37 @@ public class TaskService {
       finalStatus = aiTaskModeration.moderateTaskSynchronously(task);
     }
 
-    List<UUID> offeredTo = new ArrayList<>();
     if (!awaitingPrepayment) {
       if (finalStatus == TaskStatus.SEARCHING) {
-        try {
-          offeredTo = matching.dispatchOffers(task);
-        } catch (Exception e) {
-          log.error("Failed to dispatch offers on synchronous approval for task {}", task.getId(), e);
-        }
+        // Commit a matching job atomically with the task. Rabbit delivery starts
+        // immediately after commit; the database outbox retries across process or
+        // broker restarts, closing the commit-to-callback loss window.
+        notificationQueue.enqueueMatchingDispatch(task, resolvedOptions.sendOfferNotifications());
       }
     }
 
-    if (!awaitingPrepayment) try {
-      java.util.concurrent.CompletableFuture.runAsync(() -> {
-        try {
-          realtime.publish(
-              "task_created",
-              java.util.Map.of(
-                  "taskId", task.getId().toString(),
-                  "buyerId", buyerId.toString(),
-                  "title", task.getTitle(),
-                  "urgency", task.getUrgency().name(),
-                  "status", task.getStatus().name()));
-        } catch (Exception ignored) {
-        }
+    if (!awaitingPrepayment) {
+      // Transactional outbox write belongs inside the task transaction.
+      realtime.publish(
+          "task_created",
+          java.util.Map.of(
+              "taskId", task.getId().toString(),
+              "buyerId", buyerId.toString(),
+              "title", task.getTitle(),
+              "urgency", task.getUrgency().name(),
+              "status", task.getStatus().name()));
+      afterCommitAsync(() -> {
         try {
           pushNotifications.notifyTaskCreatedMonitor(task);
         } catch (Exception ignored) {
         }
       });
-    } catch (Exception ignored) {}
+    }
 
-    return new CreateResult(task.getId(), offeredTo);
+    // Dispatch runs from the durable job just after commit, so the creation
+    // response does not wait on Redis/routing. Realtime and the pull feed remain
+    // independent recovery paths.
+    return new CreateResult(task.getId(), List.of());
   }
 
   @Transactional
@@ -419,6 +516,7 @@ public class TaskService {
     UserEntity buyer = users.findById(buyerId)
         .orElseThrow(() -> new ForbiddenException("Buyer not found"));
     requireVerifiedEmailForLaunchAction(buyer);
+    requireUsableDetails(req.title(), req.description());
 
     TaskEntity task = new TaskEntity();
     task.setBuyerId(buyerId);
@@ -444,27 +542,16 @@ public class TaskService {
 
     tasks.save(task);
 
-    // Publish realtime event
-    try {
-      java.util.concurrent.CompletableFuture.runAsync(() -> {
-        try {
-          realtime.publish(
-              "task_assigned",
-              java.util.Map.of(
-                  "taskId", task.getId().toString(),
-                  "buyerId", buyerId.toString(),
-                  "helperId", helperId.toString(),
-                  "title", task.getTitle(),
-                  "status", task.getStatus().name()));
-        } catch (Exception ignored) {
-        }
-        try {
-          pushNotifications.notifyTaskOffered(java.util.List.of(helperId), task);
-        } catch (Exception ignored) {
-        }
-      });
-    } catch (Exception ignored) {
-    }
+    // Both events are durable outbox writes in the assignment transaction.
+    realtime.publish(
+          "task_assigned",
+          java.util.Map.of(
+              "taskId", task.getId().toString(),
+              "buyerId", buyerId.toString(),
+              "helperId", helperId.toString(),
+              "title", task.getTitle(),
+              "status", task.getStatus().name()));
+    notificationQueue.enqueueTaskOffered(java.util.List.of(helperId), task);
 
     return task;
   }
@@ -473,6 +560,9 @@ public class TaskService {
   public TaskResponse acceptTask(UUID helperId, UUID taskId) {
     UserEntity helperUser = users.findByIdForUpdate(helperId)
         .orElseThrow(() -> new ForbiddenException("Helper not found"));
+    if (helperUser.getStatus() != UserStatus.ACTIVE) {
+      throw new ForbiddenException("Helper account is not active");
+    }
     requireVerifiedEmailForLaunchAction(helperUser);
 
     var profile = helperProfiles.findById(helperId)
@@ -481,14 +571,32 @@ public class TaskService {
       throw new ForbiddenException("KYC verification is required to accept tasks");
     }
 
-    TaskEntity task = tasks.findById(taskId)
+    TaskEntity task = tasks.findByIdForUpdate(taskId)
         .orElseThrow(() -> new NotFoundException("Task not found"));
 
-    if (tasks.existsByAssignedHelperIdAndStatusIn(helperId, HELPER_ACTIVE_TASK_STATUSES)) {
+    // If task is already assigned to this helper (e.g. direct admin assignment or idempotent retry):
+    if (helperId.equals(task.getAssignedHelperId()) && task.getStatus() == TaskStatus.ASSIGNED) {
+      paymentLifecycle.bindHelper(taskId, helperId);
+      return taskMapper.toResponse(task, false);
+    }
+
+    if (tasks.existsByAssignedHelperIdAndStatusInAndIdNot(helperId, HELPER_ACTIVE_TASK_STATUSES, taskId)) {
       throw new ConflictException("Finish your current task before accepting another one");
     }
 
+    // If task was assigned to this helper but status was still SEARCHING:
+    if (helperId.equals(task.getAssignedHelperId()) && task.getStatus() == TaskStatus.SEARCHING) {
+      task.setStatus(TaskStatus.ASSIGNED);
+      tasks.save(task);
+      paymentLifecycle.bindHelper(taskId, helperId);
+      return taskMapper.toResponse(task, false);
+    }
+
     Instant now = Instant.now();
+    var state = presence.getHelperState(helperId);
+    if (!HelperPresenceService.isFreshAndOnline(state, props.matching().helperStaleAfterSeconds(), now.toEpochMilli())) {
+      throw new ForbiddenException("Go online and update your location before accepting a task");
+    }
     var offerOpt = offers.findByTaskIdAndHelperId(taskId, helperId);
     if (offerOpt.isPresent()) {
       var offer = offerOpt.get();
@@ -509,14 +617,18 @@ public class TaskService {
       offers.expireOthers(taskId, TaskOfferStatus.OFFERED, TaskOfferStatus.EXPIRED, helperId);
       task.setAssignedHelperId(helperId);
       task.setStatus(TaskStatus.ASSIGNED);
+      // Feeds the acceptance-rate term in candidate ranking. Only counted on the
+      // offer path: a walk-up claim from the pull feed was never offered, so
+      // crediting it would inflate the ratio above 1.
+      profile.setOffersAccepted(profile.getOffersAccepted() + 1);
+      helperProfiles.save(profile);
     } else {
-      var state = presence.getHelperState(helperId);
-      if (state == null || !"1".equals(state.online()) || state.lastSeenEpochMs() == null) {
-        throw new ForbiddenException("Helper location is not available");
-      }
-
+      // Walk-up claim from the pull feed: no offer row exists, so the distance
+      // check is the only gate. Bounded by the pull-feed radius, not by a push
+      // wave — a partner who can see a job in their list must be able to take it,
+      // otherwise the feed advertises work they cannot accept.
       double distMeters = GeoUtils.distanceMeters(task.getLat(), task.getLng(), state.lat(), state.lng());
-      if (distMeters > 3000d) {
+      if (distMeters > props.matching().pullFeedRadiusMeters()) {
         throw new ForbiddenException("Helper is too far from this task");
       }
 
@@ -562,7 +674,7 @@ public class TaskService {
    */
   @Transactional
   public void declineOffer(UUID helperId, UUID taskId) {
-    TaskEntity task = tasks.findById(taskId)
+    TaskEntity task = tasks.findByIdForUpdate(taskId)
         .orElseThrow(() -> new NotFoundException("Task not found"));
 
     int responded = offers.respond(
@@ -575,18 +687,15 @@ public class TaskService {
 
     // Only worth re-offering while the job is still looking for someone.
     if (task.getStatus() == TaskStatus.SEARCHING && task.getAssignedHelperId() == null) {
-      try {
-        matching.dispatchOffers(task);
-      } catch (Exception e) {
-        // The scheduled re-dispatch pass will pick this up shortly.
-        log.warn("Re-dispatch after decline failed for task {}", taskId, e);
-      }
+      // Queue in this transaction; do not hold the declining request open over
+      // Redis discovery and routing. The expected-wave field makes duplicates safe.
+      notificationQueue.enqueueMatchingDispatch(task);
     }
   }
 
   @Transactional
   public TaskResponse updateStatusAsHelper(UUID helperId, UUID taskId, TaskStatus newStatus, String otp) {
-    TaskEntity task = tasks.findById(taskId)
+    TaskEntity task = tasks.findByIdForUpdate(taskId)
         .orElseThrow(() -> new NotFoundException("Task not found"));
 
     if (task.getAssignedHelperId() == null || !task.getAssignedHelperId().equals(helperId)) {
@@ -653,6 +762,8 @@ public class TaskService {
 
     if (newStatus == TaskStatus.COMPLETED) {
       paymentLifecycle.releaseTaskEarning(task);
+      // Offline earnings are posted when receipt is confirmed, not at completion.
+      if (ledger != null) ledger.recordTaskCompletion(task);
       notificationQueue.enqueueTaskCompleted(task.getBuyerId(), task);
       invoiceEmail.sendInvoiceEmailAsync(task);
     }
@@ -693,7 +804,7 @@ public class TaskService {
 
   @Transactional
   public TaskResponse cancelTask(UUID userId, UserRole role, UUID taskId, String reason) {
-    TaskEntity task = tasks.findById(taskId)
+    TaskEntity task = tasks.findByIdForUpdate(taskId)
         .orElseThrow(() -> new NotFoundException("Task not found"));
 
     TaskStatus status = task.getStatus();
@@ -757,16 +868,12 @@ public class TaskService {
         && status == TaskStatus.PAYMENT_PENDING ? TaskStatus.PAYMENT_PENDING : TaskStatus.SCHEDULED_PENDING);
     tasks.save(task);
 
-    try {
-      realtime.publish(
+    realtime.publish(
           "task_status_changed",
           java.util.Map.of(
               "taskId", task.getId().toString(),
               "buyerId", task.getBuyerId().toString(),
               "status", TaskStatus.SCHEDULED_PENDING.name()));
-    } catch (Exception re) {
-      log.warn("Failed to publish real-time status change for task {}", task.getId(), re);
-    }
 
     return taskMapper.toResponse(task, true);
   }
@@ -904,39 +1011,96 @@ public class TaskService {
     return tasks.avgHelperRatingForBuyer(buyerId);
   }
 
-  public List<TaskEntity> listAvailableTasks(UUID helperId) {
+  /**
+   * The partner's pull feed of open jobs, nearest first, with distance attached.
+   *
+   * <p>Deliberately far wider than a push wave ({@code pullFeedRadiusMeters}, 15km
+   * by default, versus 3km for wave 0). Offers were push-only, so a job's whole
+   * lifetime reached at most a handful of partners and the sixth-nearest never
+   * learned it existed. Listing a job costs nothing per partner — only pushes do —
+   * so the feed covers the service area and lets partners opt in.
+   */
+  public AvailableTasks listAvailableTasks(UUID helperId) {
     var profileOpt = helperProfiles.findById(helperId);
     if (profileOpt.isEmpty() || profileOpt.get().getKycStatus() != HelperKycStatus.APPROVED) {
-      return java.util.List.of();
+      return AvailableTasks.empty();
     }
 
     var state = presence.getHelperState(helperId);
-    if (state == null || !"1".equals(state.online()) || state.lastSeenEpochMs() == null) {
-      return java.util.List.of();
+    Instant now = Instant.now();
+    if (!HelperPresenceService.isFreshAndOnline(state, props.matching().helperStaleAfterSeconds(), now.toEpochMilli())) {
+      return AvailableTasks.empty();
+    }
+    if (helperProfiles.findOfferEligibleIds(java.util.List.of(helperId)).isEmpty()) {
+      return AvailableTasks.empty();
     }
 
     if (tasks.existsByAssignedHelperIdAndStatusIn(helperId, HELPER_ACTIVE_TASK_STATUSES)) {
-      return java.util.List.of();
+      return AvailableTasks.empty();
     }
 
-    Instant now = Instant.now();
-    double radiusMeters = 3000d;
-    double latDelta = radiusMeters / 111_320d;
-    double cosLat = Math.max(0.1d, Math.abs(Math.cos(Math.toRadians(state.lat()))));
-    double lngDelta = radiusMeters / (111_320d * cosLat);
-    return tasks.findAvailableInBounds(
+    double radiusMeters = props.matching().pullFeedRadiusMeters();
+    GeoUtils.BoundingBox box = GeoUtils.boundingBox(state.lat(), state.lng(), radiusMeters);
+
+    // Bounding box narrows it in the index, then exact distance filters the corners.
+    record Candidate(TaskEntity task, double distanceMeters) {}
+    List<Candidate> nearby = tasks.findAvailableInBounds(
             TaskStatus.SEARCHING,
             helperId,
             now,
-            state.lat() - latDelta,
-            state.lat() + latDelta,
-            state.lng() - lngDelta,
-            state.lng() + lngDelta,
-            org.springframework.data.domain.PageRequest.of(0, 200))
+            box.minLat(),
+            box.maxLat(),
+            box.minLng(),
+            box.maxLng(),
+            org.springframework.data.domain.PageRequest.of(0, PULL_FEED_SCAN_LIMIT))
         .stream()
-        .filter(t -> GeoUtils.distanceMeters(t.getLat(), t.getLng(), state.lat(), state.lng()) <= 3000d)
-        .limit(50)
+        .map(t -> new Candidate(
+            t, GeoUtils.distanceMeters(t.getLat(), t.getLng(), state.lat(), state.lng())))
+        .filter(candidate -> candidate.distanceMeters() <= radiusMeters)
+        .sorted(java.util.Comparator.comparingDouble(Candidate::distanceMeters))
+        .limit(PULL_FEED_RETURN_LIMIT)
         .toList();
+
+    if (nearby.isEmpty()) {
+      return AvailableTasks.empty();
+    }
+
+    java.util.Map<UUID, Double> distanceByTask = new java.util.LinkedHashMap<>();
+    nearby.forEach(candidate -> distanceByTask.put(candidate.task().getId(), candidate.distanceMeters()));
+
+    // One matrix call for the whole page: N route calls on a 20s poll would be the
+    // most expensive thing in the app. Falls back to straight-line inside the chain.
+    java.util.Map<UUID, Integer> etaByTask = new java.util.LinkedHashMap<>();
+    if (geo != null) {
+      List<Integer> etas = geo.etaSecondsToDestination(
+          nearby.stream().map(c -> new double[] {c.task().getLat(), c.task().getLng()}).toList(),
+          state.lat(),
+          state.lng());
+      for (int i = 0; i < nearby.size() && i < etas.size(); i++) {
+        Integer etaSeconds = etas.get(i);
+        if (etaSeconds != null && etaSeconds > 0) {
+          etaByTask.put(nearby.get(i).task().getId(), Math.max(1, Math.round(etaSeconds / 60f)));
+        }
+      }
+    }
+
+    return new AvailableTasks(
+        nearby.stream().map(Candidate::task).toList(), distanceByTask, etaByTask);
+  }
+
+  /**
+   * The pull feed plus the per-task distance and ETA the partner app renders.
+   *
+   * <p>Carried alongside the entities rather than stuffed into them: distance is a
+   * property of the viewer, not of the task.
+   */
+  public record AvailableTasks(
+      List<TaskEntity> tasks,
+      java.util.Map<UUID, Double> distanceMetersByTask,
+      java.util.Map<UUID, Integer> etaMinutesByTask) {
+    public static AvailableTasks empty() {
+      return new AvailableTasks(List.of(), java.util.Map.of(), java.util.Map.of());
+    }
   }
 
   @Transactional
@@ -1009,8 +1173,9 @@ public class TaskService {
 
   private static boolean isValidHelperTransition(TaskStatus from, TaskStatus to) {
     return switch (from) {
-      case ASSIGNED -> to == TaskStatus.ARRIVED;
-      case ARRIVED -> to == TaskStatus.STARTED;
+      case SEARCHING -> to == TaskStatus.ASSIGNED || to == TaskStatus.ARRIVED;
+      case ASSIGNED -> to == TaskStatus.ARRIVED || to == TaskStatus.STARTED;
+      case ARRIVED -> to == TaskStatus.STARTED || to == TaskStatus.COMPLETED;
       case STARTED -> to == TaskStatus.COMPLETED;
       default -> false;
     };
@@ -1062,15 +1227,12 @@ public class TaskService {
     task.setBudgetPaise(task.getBudgetPaise() + additionalBudgetPaise);
     tasks.save(task);
 
-    try {
-      realtime.publish(
+    realtime.publish(
           "task_status_changed",
           java.util.Map.of(
               "taskId", task.getId().toString(),
               "buyerId", task.getBuyerId().toString(),
               "status", task.getStatus().name()));
-    } catch (Exception ignored) {
-    }
 
     return taskMapper.toResponse(task, true);
   }

@@ -32,6 +32,11 @@ public interface TaskRepository extends JpaRepository<TaskEntity, UUID> {
               and t.assignedHelperId is null
               and t.buyerId <> :helperId
               and (t.scheduledAt is null or t.scheduledAt <= :now)
+              and not exists (
+                select 1 from TaskOfferEntity o where o.taskId = t.id and o.helperId = :helperId
+                  and (o.status <> com.helpinminutes.api.tasks.model.TaskOfferStatus.OFFERED
+                    or o.expiresAt <= :now)
+              )
               and t.lat between :minLat and :maxLat
               and t.lng between :minLng and :maxLng
             order by t.createdAt desc
@@ -65,6 +70,10 @@ public interface TaskRepository extends JpaRepository<TaskEntity, UUID> {
 
     boolean existsByAssignedHelperIdAndStatusIn(UUID helperId, Collection<TaskStatus> statuses);
 
+    boolean existsByBuyerIdAndStatusIn(UUID buyerId, Collection<TaskStatus> statuses);
+
+    boolean existsByAssignedHelperIdAndStatusInAndIdNot(UUID helperId, Collection<TaskStatus> statuses, UUID excludeTaskId);
+
     @Query("""
             select distinct t.assignedHelperId from TaskEntity t
             where t.assignedHelperId in :helperIds
@@ -74,15 +83,20 @@ public interface TaskRepository extends JpaRepository<TaskEntity, UUID> {
             @Param("helperIds") Collection<UUID> helperIds,
             @Param("statuses") Collection<TaskStatus> statuses);
 
+    /**
+     * Tasks that have been SEARCHING since before {@code cutoff}.
+     *
+     * <p>Keyed off {@code searchingStartedAt}, not {@code createdAt}: a booking
+     * released from ADMIN_REVIEW two hours after creation was instantly past a
+     * created_at-based cutoff and got cancelled on the next cleanup tick.
+     * {@code coalesce} covers rows written before V61 backfilled the column.
+     */
     @Query("""
             select t from TaskEntity t
             where t.status = :status
               and t.assignedHelperId is null
-              and (
-                    (t.scheduledAt is null and t.createdAt <= :cutoff)
-                 or (t.scheduledAt is not null and t.scheduledAt <= :cutoff)
-              )
-            order by t.createdAt asc
+              and coalesce(t.searchingStartedAt, t.scheduledAt, t.createdAt) <= :cutoff
+            order by coalesce(t.searchingStartedAt, t.scheduledAt, t.createdAt) asc
             """)
     java.util.List<TaskEntity> findTimedOutSearchingTasks(
             @Param("status") TaskStatus status,

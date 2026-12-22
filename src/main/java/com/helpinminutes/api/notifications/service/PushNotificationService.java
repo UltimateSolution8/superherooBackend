@@ -48,6 +48,17 @@ import org.springframework.stereotype.Service;
 public class PushNotificationService {
   private static final Logger log = LoggerFactory.getLogger(PushNotificationService.class);
 
+  /** Channel used for task lifecycle pushes, including time-limited job offers. */
+  private static final String TASKS_CHANNEL_ID = "tasks";
+
+  /**
+   * FCM time-to-live for non-urgent pushes (1 hour).
+   *
+   * <p>A "task completed" notice is still worth reading after a while; an offer is
+   * not. Anything longer than this is just clutter on a phone that was off.
+   */
+  private static final long DEFAULT_PUSH_TTL_MILLIS = Duration.ofHours(1).toMillis();
+
   private final PushTokenService tokens;
   private final UserRepository users;
   private final BookingBatchItemRepository batchItems;
@@ -55,6 +66,7 @@ public class PushNotificationService {
   private final ObjectMapper mapper;
   private final FirebaseMessaging messaging;
   private final Executor adminNotificationExecutor;
+  private final com.helpinminutes.api.config.AppProperties props;
   private final HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
 
   public PushNotificationService(
@@ -66,13 +78,15 @@ public class PushNotificationService {
       @Qualifier("adminNotificationExecutor") Executor adminNotificationExecutor,
       @Value("${firebase.service-account-json:${FIREBASE_SERVICE_ACCOUNT_JSON:}}") String serviceAccountJson,
       @Value("${firebase.service-account-base64:${FIREBASE_SERVICE_ACCOUNT_BASE64:}}") String serviceAccountBase64,
-      @Value("${firebase.service-account-path:${FIREBASE_SERVICE_ACCOUNT_PATH:firebase-service-account.json}}") String serviceAccountPath) {
+      @Value("${firebase.service-account-path:${FIREBASE_SERVICE_ACCOUNT_PATH:firebase-service-account.json}}") String serviceAccountPath,
+      com.helpinminutes.api.config.AppProperties props) {
     this.tokens = tokens;
     this.users = users;
     this.batchItems = batchItems;
     this.redis = redis;
     this.mapper = mapper;
     this.adminNotificationExecutor = adminNotificationExecutor;
+    this.props = props;
     this.messaging = initFirebase(serviceAccountJson, serviceAccountBase64, serviceAccountPath);
   }
 
@@ -89,7 +103,7 @@ public class PushNotificationService {
         }
       }
       if (payload == null || payload.isBlank()) {
-        log.warn("Push notifications disabled: missing FIREBASE_SERVICE_ACCOUNT_JSON or BASE64. Will use Expo push API as fallback.");
+        log.warn("Firebase push disabled: missing service-account credentials. Expo push tokens remain supported; raw FCM tokens will retry and alert.");
         return null;
       }
       if (FirebaseApp.getApps().isEmpty()) {
@@ -135,6 +149,7 @@ public class PushNotificationService {
         .map(u -> u.getId())
         .collect(java.util.stream.Collectors.toSet());
 
+    RuntimeException deliveryFailure = null;
     for (UUID helperId : helperIds) {
       // Hard guard: task-created/offered notifications are for helpers only.
       if (!confirmedHelperIds.contains(helperId)) {
@@ -172,11 +187,13 @@ public class PushNotificationService {
         data.put("type", "TASK_OFFERED");
         data.put("taskId", task.getId().toString());
         data.put("title", task.getTitle() == null ? "Task" : task.getTitle());
-        data.put("urgency", task.getUrgency().name());
+        data.put("urgency", task.getUrgency() == null ? "NORMAL" : task.getUrgency().name());
         data.put("budgetPaise", String.valueOf(budgetPaise));
         data.put("amountText", amountText == null ? "" : amountText);
-        data.put("lat", String.valueOf(task.getLat()));
-        data.put("lng", String.valueOf(task.getLng()));
+        // Push payloads are visible before acceptance. Keep the nearby context but
+        // reveal the exact citizen pin only in the assigned task response.
+        data.put("lat", String.valueOf(approximateCoordinate(task.getLat())));
+        data.put("lng", String.valueOf(approximateCoordinate(task.getLng())));
         if (bulkMeta != null) {
           data.put("bulkRequest", "true");
           data.put("batchId", bulkMeta.batchId().toString());
@@ -190,25 +207,21 @@ public class PushNotificationService {
         sendToTokens(task.getId(), helperId, tokenList, title, body, data, "tasks");
       } catch (Exception e) {
         log.warn("Failed to send push notifications for task {} to helper {}", task.getId(), helperId, e);
+        if (deliveryFailure == null) {
+          deliveryFailure = e instanceof RuntimeException runtime
+              ? runtime
+              : new IllegalStateException("Task offer push failed", e);
+        }
       }
     }
+    // The Rabbit listener must see a failure so its retry/DLQ policy can run.
+    // Successful recipients may see a duplicate on a retry; Android collapse keys
+    // coalesce those, while losing the failed recipients would be worse.
+    if (deliveryFailure != null) throw deliveryFailure;
   }
 
-  /**
-   * When a task is created we also want to nudge helpers such that they refresh
-   * even if we haven't explicitly offered to them yet.  This method simply
-   * re‑uses the task offered logic because it already handles token filtering and
-   * formatting.
-   */
-  public void notifyTaskCreated(List<UUID> helperIds, TaskEntity task) {
-    notifyTaskCreated(helperIds, task, null);
-  }
-
-  public void notifyTaskCreated(List<UUID> helperIds, TaskEntity task, Map<UUID, Double> distanceByHelper) {
-    // reuse the same implementation as offered, helpers will see a notification
-    // that looks identical to an offer (title/body) and the app treats it the
-    // same way (refresh available tasks).
-    notifyTaskOffered(helperIds, task, distanceByHelper);
+  private static double approximateCoordinate(double value) {
+    return Math.round(value * 100d) / 100d;
   }
 
   public void notifyTaskCreatedMonitor(TaskEntity task) {
@@ -297,12 +310,8 @@ public class PushNotificationService {
       }
     }
     if (tokenList.isEmpty()) return;
-    try {
-      sendToTokens(task.getId(), buyerId, tokenList, "Task accepted", "A Superheroo is on the way.",
-          Map.of("type", "TASK_ACCEPTED", "taskId", task.getId().toString()), "tasks");
-    } catch (Exception e) {
-      log.warn("Failed to send task accepted notification for task {}", task.getId(), e);
-    }
+    sendToTokens(task.getId(), buyerId, tokenList, "Task accepted", "A Superheroo is on the way.",
+        Map.of("type", "TASK_ACCEPTED", "taskId", task.getId().toString()), "tasks");
   }
 
   public void notifyBuyerTaskCompleted(UUID buyerId, TaskEntity task) {
@@ -316,12 +325,8 @@ public class PushNotificationService {
       }
     }
     if (tokenList.isEmpty()) return;
-    try {
-      sendToTokens(task.getId(), buyerId, tokenList, "Task completed", "Please rate your Superheroo.",
-          Map.of("type", "TASK_COMPLETED", "taskId", task.getId().toString()), "tasks");
-    } catch (Exception e) {
-      log.warn("Failed to send task completed notification for task {}", task.getId(), e);
-    }
+    sendToTokens(task.getId(), buyerId, tokenList, "Task completed", "Please rate your Superheroo.",
+        Map.of("type", "TASK_COMPLETED", "taskId", task.getId().toString()), "tasks");
   }
 
   public void notifyBuyerHelperArrived(UUID buyerId, TaskEntity task) {
@@ -340,6 +345,34 @@ public class PushNotificationService {
           Map.of("type", "TASK_ARRIVED", "taskId", task.getId().toString()), "tasks");
     } catch (Exception e) {
       log.warn("Failed to send helper arrived notification for task {}", task.getId(), e);
+    }
+  }
+
+  /**
+   * Tells the citizen their booking is being checked by a person.
+   *
+   * <p>Previously nothing was sent: a task routed to moderation just sat in the
+   * citizen's list with no explanation, and this service was injected into
+   * {@code AiTaskModerationService} but never called.
+   */
+  public void notifyBuyerTaskUnderReview(UUID buyerId, TaskEntity task) {
+    if (buyerId == null || task == null) return;
+    List<PushTokenEntity> tokenEntities = tokens.getTokensForUsers(List.of(buyerId));
+    if (tokenEntities.isEmpty()) return;
+    List<String> tokenList = new ArrayList<>();
+    for (PushTokenEntity t : tokenEntities) {
+      if (t.getToken() != null && !t.getToken().isBlank()) {
+        tokenList.add(t.getToken());
+      }
+    }
+    if (tokenList.isEmpty()) return;
+    try {
+      sendToTokens(task.getId(), buyerId, tokenList,
+          "Checking your request",
+          "A team member is reviewing your booking. We'll start the search shortly.",
+          Map.of("type", "TASK_UNDER_REVIEW", "taskId", task.getId().toString()), "tasks");
+    } catch (Exception e) {
+      log.warn("Failed to send under-review notification for task {}", task.getId(), e);
     }
   }
 
@@ -424,6 +457,23 @@ public class PushNotificationService {
     }
   }
 
+  public void notifyBankAccountChanged(UUID userId, String bankName, String last4) {
+    List<PushTokenEntity> tokenEntities = tokens.getTokensForUsers(List.of(userId));
+    List<String> tokenList = tokenEntities.stream()
+        .map(PushTokenEntity::getToken)
+        .filter(value -> value != null && !value.isBlank())
+        .toList();
+    if (tokenList.isEmpty()) return;
+    String bank = bankName == null || bankName.isBlank() ? "Bank account" : bankName;
+    try {
+      sendToTokens(null, userId, tokenList, "Bank account updated",
+          bank + " account ending " + last4 + " is now saved for future payouts.",
+          Map.of("type", "BANK_ACCOUNT_CHANGED"), "default");
+    } catch (Exception e) {
+      log.warn("Failed to send bank-change security notification for user {}", userId, e);
+    }
+  }
+
   public void notifyMediatorBulkJobAvailable(BookingBatchEntity batch, List<UUID> mediatorIds) {
     if (batch == null || mediatorIds == null || mediatorIds.isEmpty()) return;
     List<PushTokenEntity> tokenEntities = tokens.getTokensForUsers(mediatorIds);
@@ -447,13 +497,31 @@ public class PushNotificationService {
         "batchId", batch.getId().toString(),
         "helpersNeeded", String.valueOf(batch.getRequestedHelperCount() == null ? 1 : batch.getRequestedHelperCount())
     );
+    RuntimeException deliveryFailure = null;
     for (Map.Entry<UUID, List<String>> entry : tokensByUser.entrySet()) {
       try {
         sendToTokens(null, entry.getKey(), entry.getValue(), title, body, data, "tasks");
       } catch (Exception e) {
         log.warn("Failed mediator bulk push user={} batch={}", entry.getKey(), batch.getId(), e);
+        if (deliveryFailure == null) {
+          deliveryFailure = e instanceof RuntimeException runtime
+              ? runtime
+              : new IllegalStateException("Mediator job push failed", e);
+        }
       }
     }
+    if (deliveryFailure != null) throw deliveryFailure;
+  }
+
+  /**
+   * TTL for task-channel pushes, derived from the offer acceptance window.
+   *
+   * <p>A small grace margin over the offer TTL: an offer that lands after it lapsed
+   * is worse than one that never arrives, because the partner taps it and gets a
+   * "no longer available" error.
+   */
+  private long timeCriticalTtlMillis() {
+    return Duration.ofSeconds(props.matching().offerTtlSeconds() + 15L).toMillis();
   }
 
   private void pruneInvalidTokens(UUID taskId, UUID userId, List<String> tokenList, BatchResponse response) {
@@ -477,6 +545,7 @@ public class PushNotificationService {
     if (tokenList == null || tokenList.isEmpty()) return;
     List<String> expoTokens = new ArrayList<>();
     List<String> fcmTokens = new ArrayList<>();
+    RuntimeException fcmFailure = null;
     for (String token : tokenList) {
       if (isExpoToken(token)) {
         expoTokens.add(token);
@@ -486,35 +555,63 @@ public class PushNotificationService {
     }
     if (!fcmTokens.isEmpty()) {
       if (messaging == null) {
-        // Firebase is not initialized — route FCM tokens through Expo push API as fallback.
-        // Expo can relay push notifications to FCM devices if the app uses expo-notifications.
-        log.info("Firebase not initialized; routing {} FCM token(s) through Expo push API fallback for user {} task {}", fcmTokens.size(), userId, taskId);
-        expoTokens.addAll(fcmTokens);
+        // Expo's service accepts Expo push tokens, not raw FCM registration tokens.
+        // Treat missing Firebase credentials as retryable/observable configuration
+        // failure instead of sending invalid tokens and reporting success.
+        fcmFailure = new IllegalStateException("Firebase is not initialized for FCM tokens");
       } else {
+        // HIGH priority and a TTL matched to the message's usefulness.
+        //
+        // Without them, Android Doze and App Standby buffer the message and may
+        // deliver a job offer after its acceptance window has already closed — the
+        // partner gets an alert for work they can no longer take. Channel
+        // importance in the app controls *presentation*; only AndroidConfig
+        // priority controls FCM delivery urgency.
+        //
+        // TTL also stops a stale offer arriving when the phone wakes up an hour
+        // later: FCM drops it instead.
+        boolean timeCritical = TASKS_CHANNEL_ID.equals(channelId);
+        var androidBuilder = com.google.firebase.messaging.AndroidConfig.builder()
+            .setPriority(com.google.firebase.messaging.AndroidConfig.Priority.HIGH)
+            .setTtl(timeCritical ? timeCriticalTtlMillis() : DEFAULT_PUSH_TTL_MILLIS)
+            .setNotification(com.google.firebase.messaging.AndroidNotification.builder()
+                .setChannelId(channelId)
+                .build());
+        if (taskId != null) {
+          // At-least-once queue delivery may retry after an uncertain broker/FCM
+          // acknowledgement. Android replaces an older notification for this task.
+          androidBuilder.setCollapseKey("task:" + taskId);
+        }
+        var androidConfig = androidBuilder.build();
         MulticastMessage.Builder builder = MulticastMessage.builder()
             .addAllTokens(fcmTokens)
             .setNotification(Notification.builder().setTitle(title).setBody(body).build())
-            .setAndroidConfig(com.google.firebase.messaging.AndroidConfig.builder()
-                .setNotification(com.google.firebase.messaging.AndroidNotification.builder()
-                    .setChannelId(channelId)
-                    .build())
-                .build());
+            .setAndroidConfig(androidConfig);
         data.forEach(builder::putData);
         try {
           BatchResponse response = messaging.sendEachForMulticast(builder.build());
           log.info("FCM push sent user={} task={}: success={}, failure={}",
                userId, taskId, response.getSuccessCount(), response.getFailureCount());
           pruneInvalidTokens(taskId, userId, fcmTokens, response);
+          List<SendResponse> results = response.getResponses();
+          for (int i = 0; i < results.size() && i < fcmTokens.size(); i++) {
+            SendResponse result = results.get(i);
+            if (!result.isSuccessful() && !isPermanentTokenError(result.getException())) {
+              fcmFailure = new IllegalStateException("FCM returned a transient delivery failure");
+            }
+          }
         } catch (Exception e) {
-          log.warn("Failed FCM push user={} task={}; falling back to Expo push API", userId, taskId, e);
-          // Fallback: try sending FCM tokens via Expo push API
-          expoTokens.addAll(fcmTokens);
+          log.warn("Failed FCM push user={} task={}; scheduling retry", userId, taskId, e);
+          fcmFailure = e instanceof RuntimeException runtime
+              ? runtime
+              : new IllegalStateException("FCM delivery failed", e);
         }
       }
     }
     if (!expoTokens.isEmpty()) {
       sendExpoPush(userId, taskId, expoTokens, title, body, data, channelId);
     }
+    if (fcmFailure != null) throw fcmFailure;
   }
 
   private boolean isExpoToken(String token) {
@@ -551,12 +648,39 @@ public class PushNotificationService {
           .build();
       HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
       if (response.statusCode() < 200 || response.statusCode() >= 300) {
-        log.warn("Expo push failed user={} task={} status={} body={}", userId, taskId, response.statusCode(), response.body());
-        return;
+        throw new IllegalStateException("Expo push returned HTTP " + response.statusCode());
       }
+      validateExpoTickets(tokenList, response.body());
       log.info("Expo push sent user={} task={} count={}", userId, taskId, tokenList.size());
     } catch (Exception e) {
       log.warn("Failed Expo push user={} task={}", userId, taskId, e);
+      throw e instanceof RuntimeException runtime
+          ? runtime
+          : new IllegalStateException("Expo push delivery failed", e);
+    }
+  }
+
+  /** A 200 response can still contain per-token failures; surface transient ones. */
+  private void validateExpoTickets(List<String> tokenList, String responseBody) throws Exception {
+    com.fasterxml.jackson.databind.JsonNode root = mapper.readTree(responseBody);
+    com.fasterxml.jackson.databind.JsonNode tickets = root.path("data");
+    if (!tickets.isArray() || tickets.size() != tokenList.size()) {
+      throw new IllegalStateException("Expo push response did not contain all delivery tickets");
+    }
+    List<String> permanentlyInvalid = new ArrayList<>();
+    for (int i = 0; i < tickets.size(); i++) {
+      com.fasterxml.jackson.databind.JsonNode ticket = tickets.get(i);
+      if ("ok".equalsIgnoreCase(ticket.path("status").asText())) continue;
+      String code = ticket.path("details").path("error").asText("");
+      if ("DeviceNotRegistered".equals(code) || "MismatchSenderId".equals(code)) {
+        permanentlyInvalid.add(tokenList.get(i));
+        continue;
+      }
+      throw new IllegalStateException(
+          "Expo push ticket failed" + (code.isBlank() ? "" : ": " + code));
+    }
+    if (!permanentlyInvalid.isEmpty()) {
+      tokens.removeTokens(permanentlyInvalid);
     }
   }
 

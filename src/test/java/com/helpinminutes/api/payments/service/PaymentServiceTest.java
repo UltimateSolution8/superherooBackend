@@ -78,7 +78,7 @@ class PaymentServiceTest {
             "test-access-secret-0123456789abcdef0123456789abcdef",
             "test-refresh-secret-0123456789abcdef0123456789abcdef",
             900, 3600),
-        new com.helpinminutes.api.config.AppProperties.Otp(300, false),
+        new com.helpinminutes.api.config.AppProperties.Otp(300),
         new com.helpinminutes.api.config.AppProperties.Matching(9, 3, 5, 120, 120),
         new com.helpinminutes.api.config.AppProperties.Realtime("him:rt:events", "", "", 500),
         new com.helpinminutes.api.config.AppProperties.Payments(true));
@@ -130,7 +130,8 @@ class PaymentServiceTest {
         new ObjectMapper(),
         manager,
         mock(PaymentLifecycleService.class),
-        onlinePaymentsEnabled());
+        onlinePaymentsEnabled(),
+        mock(LedgerService.class));
     when(payments.save(any(PaymentEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
     when(attempts.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
   }

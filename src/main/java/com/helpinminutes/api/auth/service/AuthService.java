@@ -85,7 +85,11 @@ public class AuthService {
   }
 
   public String startOtp(String phone, String channel) {
-    return otp.startOtp(phone, channel);
+    return otp.startOtp(phone, channel, null, null);
+  }
+
+  public String startOtp(String phone, String channel, String appHash, UserRole role) {
+    return otp.startOtp(phone, channel, appHash, role);
   }
 
   @Transactional
@@ -101,7 +105,7 @@ public class AuthService {
           throw new BadRequestException("Admin signup is disabled");
         }
       }
-      if (role == UserRole.KYC || role == UserRole.SUPPORT || role == UserRole.MEDIATOR) {
+      if (role == UserRole.ADMIN_READONLY || role == UserRole.KYC || role == UserRole.SUPPORT || role == UserRole.MEDIATOR) {
         throw new BadRequestException("This account must be created by an admin before login");
       }
 
@@ -152,6 +156,10 @@ public class AuthService {
 
     UserEntity user = users.findById(subject.userId())
         .orElseThrow(() -> new BadRequestException("User not found"));
+    if (user.getStatus() != UserStatus.ACTIVE) {
+      refreshTokens.revokeAllByUserId(user.getId(), now);
+      throw new BadRequestException("User is not active");
+    }
 
     String newAccess = jwt.createAccessToken(user);
     String newRefresh = jwt.createRefreshToken(user);
@@ -162,7 +170,7 @@ public class AuthService {
 
   @Transactional
   public AuthResponse signupWithPassword(String email, String password, String phone, String displayName, UserRole role) {
-    if (role == UserRole.ADMIN || role == UserRole.KYC || role == UserRole.SUPPORT || role == UserRole.MEDIATOR) {
+    if (role == UserRole.ADMIN || role == UserRole.ADMIN_READONLY || role == UserRole.KYC || role == UserRole.SUPPORT || role == UserRole.MEDIATOR) {
       throw new BadRequestException("This account must be created by an admin");
     }
     String em = InputValidators.requireEmail(email);
@@ -283,6 +291,9 @@ public class AuthService {
     UserEntity user = users.findByEmail(em).orElseThrow(() -> new BadRequestException("Account not found"));
     if (!emailVerificationService.verifyEmailOtp(em, otpCode)) {
       throw new BadRequestException("Invalid verification code");
+    }
+    if (user.getStatus() != UserStatus.ACTIVE) {
+      throw new BadRequestException("User is not active");
     }
     user.setEmailVerified(true);
     users.save(user);

@@ -21,6 +21,7 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
+import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
@@ -432,6 +433,52 @@ public class SupabaseStorageService {
 
     // Non-supabase fallback
     return base + "/" + bucket + "/" + key;
+  }
+
+  /**
+   * Best-effort removal of an uploaded object belonging to this bucket.
+   *
+   * <p>Never throws: account deletion commits in PostgreSQL first, and a missing or
+   * already-removed object must not roll back or fail deletion.
+   */
+  public boolean deleteByPublicUrl(String url) {
+    if (url == null || url.isBlank() || !isConfigured()) {
+      return false;
+    }
+    String key = extractObjectKey(url.trim());
+    if (key == null || key.isBlank()) {
+      return false;
+    }
+    try (S3Client s3 = s3Client()) {
+      s3.deleteObject(DeleteObjectRequest.builder().bucket(bucket).key(key).build());
+      return true;
+    } catch (Exception e) {
+      log.warn("Failed to delete storage object key={}: {}", key, e.getMessage());
+      return false;
+    }
+  }
+
+  private String extractObjectKey(String url) {
+    String publicMarker = "/storage/v1/object/public/" + bucket + "/";
+    int idx = url.indexOf(publicMarker);
+    if (idx >= 0) {
+      return url.substring(idx + publicMarker.length());
+    }
+    if (!publicBaseUrl.isBlank()) {
+      String base = trimSlash(publicBaseUrl) + "/" + bucket + "/";
+      if (url.startsWith(base)) {
+        return url.substring(base.length());
+      }
+      String plainBase = trimSlash(publicBaseUrl) + "/";
+      if (url.startsWith(plainBase)) {
+        return url.substring(plainBase.length());
+      }
+    }
+    String endpointBase = trimSlash(endpoint) + "/" + bucket + "/";
+    if (!endpoint.isBlank() && url.startsWith(endpointBase)) {
+      return url.substring(endpointBase.length());
+    }
+    return null;
   }
 
   private static String trimSlash(String s) {

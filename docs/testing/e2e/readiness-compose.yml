@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: superherooo_readiness
+      POSTGRES_USER: readiness
+      POSTGRES_PASSWORD: readiness-local-only
+    ports:
+      - "127.0.0.1:54329:5432"
+    healthcheck:
+      test: [CMD, pg_isready, -U, readiness, -d, superherooo_readiness]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:56379:6379"
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  rabbitmq:
+    image: rabbitmq:3.13-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: readiness
+      RABBITMQ_DEFAULT_PASS: readiness-local-only
+    ports:
+      - "127.0.0.1:55672:5672"
+    healthcheck:
+      test: [CMD, rabbitmq-diagnostics, -q, ping]
+      interval: 3s
+      timeout: 5s
+      retries: 20

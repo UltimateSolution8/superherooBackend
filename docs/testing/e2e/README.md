@@ -3,7 +3,17 @@
 Run against a **local or staging** stack, never production — both create and
 cancel real tasks.
 
-## Setup
+## Current release-readiness smoke
+
+Use JDK 21, install `Realtime` dependencies with `npm ci`, run `mvn package` from `Backend`, then run:
+
+```sh
+READINESS_NO_MATCH=1 bash docs/testing/e2e/run-readiness.sh
+```
+
+Add `READINESS_LOAD=1` for the loopback-only capacity profile or `READINESS_RAZORPAY_TEST=1` with explicit sandbox-only credentials. See [the readiness report](../../PRODUCTION_READINESS.md) for results and limitations. OTPs are not returned by the current API; the harness reads only its isolated fixture Redis.
+
+## Legacy fixture setup
 
 ```bash
 createdb him_e2e && psql -d him_e2e -c "CREATE EXTENSION IF NOT EXISTS pgcrypto;"
@@ -21,9 +31,10 @@ live-session lifecycle tests.
 python3 api_e2e_test.py
 ```
 
-55 checks: auth bypass regressions, signup validation, forgot/reset, session
-revocation, reviewer accounts, geofence, payment-mode enforcement, matching,
-decline, the task lifecycle, and rate limiting. Exits non-zero on any failure.
+65 checks: auth bypass regressions, signup validation, forgot/reset, session
+revocation, reviewer accounts, Madhapur autocomplete and routing, geofence,
+payment-mode enforcement, matching, decline, the complete citizen-to-partner
+task lifecycle, and rate limiting. Exits non-zero on any failure.
 
 ## Load
 

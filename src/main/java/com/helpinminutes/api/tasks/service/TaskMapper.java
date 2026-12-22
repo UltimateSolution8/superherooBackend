@@ -17,6 +17,7 @@ import org.springframework.stereotype.Component;
 
 import com.helpinminutes.api.batches.repo.BookingBatchItemRepository;
 import com.helpinminutes.api.mediator.repo.MediatorJobWorkerRepository;
+import com.helpinminutes.api.payments.service.LedgerService;
 
 @Component
 public class TaskMapper {
@@ -25,18 +26,21 @@ public class TaskMapper {
     private final com.helpinminutes.api.common.TranslationService translationService;
     private final BookingBatchItemRepository bookingBatchItems;
     private final MediatorJobWorkerRepository mediatorWorkers;
+    private final LedgerService ledger;
 
     public TaskMapper(
             UserRepository users,
             TaskRepository tasks,
             com.helpinminutes.api.common.TranslationService translationService,
             BookingBatchItemRepository bookingBatchItems,
-            MediatorJobWorkerRepository mediatorWorkers) {
+            MediatorJobWorkerRepository mediatorWorkers,
+            LedgerService ledger) {
         this.users = users;
         this.tasks = tasks;
         this.translationService = translationService;
         this.bookingBatchItems = bookingBatchItems;
         this.mediatorWorkers = mediatorWorkers;
+        this.ledger = ledger;
     }
 
     public TaskResponse toResponse(TaskEntity t, boolean includeOtp) {
@@ -44,11 +48,57 @@ public class TaskMapper {
     }
 
     public List<TaskResponse> toResponseList(List<TaskEntity> taskEntities, boolean includeOtp) {
+        return toResponseList(taskEntities, includeOtp, Map.of(), Map.of());
+    }
+
+    /**
+     * Maps tasks with per-viewer distance and ETA attached.
+     *
+     * <p>Used by the partner's available-tasks feed. Distance is computed once by
+     * the caller (which already knows the partner's position) rather than in here,
+     * because the mapper is shared by every task view and most of them have no
+     * viewer location at all.
+     */
+    public List<TaskResponse> toResponseList(
+            List<TaskEntity> taskEntities,
+            boolean includeOtp,
+            Map<UUID, Double> distanceMetersByTask,
+            Map<UUID, Integer> etaMinutesByTask) {
+        return toResponseList(
+                taskEntities, includeOtp, distanceMetersByTask, etaMinutesByTask, false);
+    }
+
+    /**
+     * Pre-acceptance marketplace view.
+     *
+     * <p>A nearby partner needs payout, duration, approximate area, distance and
+     * ETA to decide. They do not need the citizen's phone, exact pin, landmark or
+     * identity until assignment. Coordinates are rounded to roughly a one-kilometre
+     * cell; the full response is returned immediately after a successful accept.
+     */
+    public List<TaskResponse> toAvailableResponseList(
+            List<TaskEntity> taskEntities,
+            Map<UUID, Double> distanceMetersByTask,
+            Map<UUID, Integer> etaMinutesByTask) {
+        return toResponseList(taskEntities, false, distanceMetersByTask, etaMinutesByTask, true);
+    }
+
+    public TaskResponse toAvailableResponse(TaskEntity task) {
+        return toResponseList(List.of(task), false, Map.of(), Map.of(), true).get(0);
+    }
+
+    private List<TaskResponse> toResponseList(
+            List<TaskEntity> taskEntities,
+            boolean includeOtp,
+            Map<UUID, Double> distanceMetersByTask,
+            Map<UUID, Integer> etaMinutesByTask,
+            boolean approximateBeforeAccept) {
         if (taskEntities == null || taskEntities.isEmpty()) {
             return Collections.emptyList();
         }
 
         Set<UUID> buyerIds = taskEntities.stream()
+                .filter(task -> !shouldMask(task, approximateBeforeAccept))
                 .map(TaskEntity::getBuyerId)
                 .filter(java.util.Objects::nonNull)
                 .collect(Collectors.toSet());
@@ -77,13 +127,17 @@ public class TaskMapper {
                 batchIdsByTask.putIfAbsent(worker.getTaskId(), worker.getBatchId()));
 
         return taskEntities.stream()
-                .map(t -> mapToResponse(t, includeOtp, userMap, buyerStats, helperStats, batchIdsByTask))
+                .map(t -> mapToResponse(t, includeOtp, userMap, buyerStats, helperStats, batchIdsByTask,
+                        distanceMetersByTask, etaMinutesByTask, approximateBeforeAccept))
                 .collect(Collectors.toList());
     }
 
     private TaskResponse mapToResponse(TaskEntity t, boolean includeOtp, Map<UUID, UserEntity> userMap,
             Map<UUID, UserStats> buyerStatsMap, Map<UUID, UserStats> helperStatsMap,
-            Map<UUID, UUID> batchIdsByTask) {
+            Map<UUID, UUID> batchIdsByTask,
+            Map<UUID, Double> distanceMetersByTask,
+            Map<UUID, Integer> etaMinutesByTask,
+            boolean approximateBeforeAccept) {
         UserEntity buyer = userMap.get(t.getBuyerId());
         UserEntity helper = userMap.get(t.getAssignedHelperId());
         UserStats buyerStats = buyerStatsMap.get(t.getBuyerId());
@@ -104,21 +158,29 @@ public class TaskMapper {
         String translatedTitle = translationService.translate(t.getTitle(), acceptLanguage);
         String translatedDescription = translationService.translate(t.getDescription(), acceptLanguage);
 
+        // Same call the ledger books with, so what the partner is shown and what is
+        // written to ledger_entries cannot drift apart.
+        long gross = t.getBudgetPaise() == null ? 0L : t.getBudgetPaise();
+        long commission = ledger.commissionPaise(gross);
+
         UUID batchId = batchIdsByTask.get(t.getId());
+        boolean masked = shouldMask(t, approximateBeforeAccept);
+        double responseLat = masked ? roundCoordinate(t.getLat()) : t.getLat();
+        double responseLng = masked ? roundCoordinate(t.getLng()) : t.getLng();
 
         return new TaskResponse(
                 t.getId(),
-                t.getBuyerId(),
-                buyerPhone,
-                buyerName,
+                masked ? null : t.getBuyerId(),
+                masked ? null : buyerPhone,
+                masked ? null : buyerName,
                 translatedTitle,
                 translatedDescription,
                 t.getUrgency(),
                 t.getTimeMinutes(),
                 t.getBudgetPaise(),
-                t.getLat(),
-                t.getLng(),
-                t.getAddressText(),
+                responseLat,
+                responseLng,
+                masked ? "Approximate task area" : t.getAddressText(),
                 t.getScheduledAt(),
                 t.getStatus(),
                 t.getAssignedHelperId(),
@@ -151,11 +213,26 @@ public class TaskMapper {
                 t.getCancelledByRole(),
                 t.getCancelledAt(),
                 t.getCreatedAt(),
-                t.getLandmark(),
+                t.getSearchingStartedAt(),
+                masked ? null : t.getLandmark(),
                 t.getRecurringTaskId(),
                 batchId,
                 t.getPaymentCollectionMode(),
-                t.getVerificationMode());
+                t.getVerificationMode(),
+                distanceMetersByTask.get(t.getId()),
+                etaMinutesByTask.get(t.getId()),
+                commission,
+                gross - commission);
+    }
+
+    private static double roundCoordinate(double value) {
+        return Math.round(value * 100d) / 100d;
+    }
+
+    private static boolean shouldMask(TaskEntity task, boolean approximateBeforeAccept) {
+        return approximateBeforeAccept
+                && task.getStatus() == TaskStatus.SEARCHING
+                && task.getAssignedHelperId() == null;
     }
 
     private String getAcceptLanguageHeader() {

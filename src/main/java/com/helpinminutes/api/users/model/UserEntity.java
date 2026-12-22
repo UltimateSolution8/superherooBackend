@@ -58,6 +58,12 @@ public class UserEntity {
   @Column(name = "updated_at", nullable = false)
   private Instant updatedAt;
 
+  @Column(name = "deleted_at")
+  private Instant deletedAt;
+
+  @Column(name = "token_revoked_at")
+  private Instant tokenRevokedAt;
+
   @PrePersist
   public void prePersist() {
     if (id == null) {
@@ -191,5 +197,21 @@ public class UserEntity {
 
   public void setGender(String gender) {
     this.gender = gender;
+  }
+
+  public Instant getDeletedAt() {
+    return deletedAt;
+  }
+
+  public void setDeletedAt(Instant deletedAt) {
+    this.deletedAt = deletedAt;
+  }
+
+  public Instant getTokenRevokedAt() {
+    return tokenRevokedAt;
+  }
+
+  public void setTokenRevokedAt(Instant tokenRevokedAt) {
+    this.tokenRevokedAt = tokenRevokedAt;
   }
 }

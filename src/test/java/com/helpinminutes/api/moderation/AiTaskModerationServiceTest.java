@@ -1,15 +1,23 @@
 package com.helpinminutes.api.moderation;
 
-import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.Mockito.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.helpinminutes.api.matching.MatchingService;
+import com.helpinminutes.api.notifications.service.NotificationQueueService;
 import com.helpinminutes.api.moderation.dto.AIReviewResult;
 import com.helpinminutes.api.moderation.dto.TaskModerationPayload;
 import com.helpinminutes.api.moderation.llm.LlmClient;
 import com.helpinminutes.api.moderation.service.AiTaskModerationService;
 import com.helpinminutes.api.moderation.service.ModerationDecisionEngine;
+import com.helpinminutes.api.moderation.service.ModerationResultCache;
 import com.helpinminutes.api.notifications.service.PushNotificationService;
 import com.helpinminutes.api.realtime.RealtimePublisher;
 import com.helpinminutes.api.tasks.event.TaskCreatedEvent;
@@ -19,110 +27,153 @@ import com.helpinminutes.api.tasks.model.TaskStatus;
 import com.helpinminutes.api.tasks.repo.TaskAiReviewRepository;
 import com.helpinminutes.api.tasks.repo.TaskAuditLogRepository;
 import com.helpinminutes.api.tasks.repo.TaskRepository;
+import com.helpinminutes.api.tasks.service.TaskModerationService;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+/**
+ * End-to-end behaviour of the moderation cascade.
+ *
+ * <p>Uses a real {@link ModerationDecisionEngine} and {@link TaskModerationService}
+ * rather than mocks: the whole point of the change is which tier a given piece of
+ * text lands in, and a stubbed decision engine would assert nothing about that.
+ */
 class AiTaskModerationServiceTest {
 
   private TaskRepository taskRepository;
   private TaskAiReviewRepository aiReviewRepository;
-  private TaskAuditLogRepository auditLogRepository;
   private LlmClient llmClient;
-  private ModerationDecisionEngine decisionEngine;
-  private MatchingService matchingService;
-  private RealtimePublisher realtime;
+  private NotificationQueueService matchingQueue;
   private PushNotificationService pushNotifications;
-  private ObjectMapper objectMapper;
-  private SimpleMeterRegistry meterRegistry;
+  private RecordingCache resultCache;
   private AiTaskModerationService service;
 
   @BeforeEach
   void setUp() {
     taskRepository = mock(TaskRepository.class);
     aiReviewRepository = mock(TaskAiReviewRepository.class);
-    auditLogRepository = mock(TaskAuditLogRepository.class);
     llmClient = mock(LlmClient.class);
-    decisionEngine = mock(ModerationDecisionEngine.class);
-    matchingService = mock(MatchingService.class);
-    realtime = mock(RealtimePublisher.class);
+    matchingQueue = mock(NotificationQueueService.class);
     pushNotifications = mock(PushNotificationService.class);
-    objectMapper = new ObjectMapper();
-    meterRegistry = new SimpleMeterRegistry();
+    resultCache = new RecordingCache();
 
     service = new AiTaskModerationService(
         taskRepository,
         aiReviewRepository,
-        auditLogRepository,
+        mock(TaskAuditLogRepository.class),
         llmClient,
-        decisionEngine,
-        matchingService,
-        realtime,
+        new ModerationDecisionEngine(new TaskModerationService()),
+        matchingQueue,
+        mock(RealtimePublisher.class),
         pushNotifications,
-        objectMapper,
-        meterRegistry
-    );
+        new ObjectMapper(),
+        new SimpleMeterRegistry(),
+        resultCache);
   }
 
-  @Test
-  void handlesTaskCreatedEventAndApprovesSafeTask() {
-    UUID taskId = UUID.randomUUID();
-    TaskEntity task = new TaskEntity();
-    task.setBuyerId(UUID.randomUUID());
-    task.setTitle("Deliver groceries");
-    task.setDescription("Buy milk, eggs and bread");
-    task.setStatus(TaskStatus.AI_PENDING);
-
-    when(taskRepository.findById(taskId)).thenReturn(Optional.of(task));
-    when(decisionEngine.runLocalPreCheck(any(), any())).thenReturn(Collections.emptyList());
-
-    AIReviewResult aiResult = new AIReviewResult(
-        "APPROVED", 98, 5, 95,
-        List.of("Legitimate task"), Collections.emptyList(), false,
-        "{}", "z-ai/glm-4.7-flash-free", 120L
-    );
-    when(llmClient.evaluateTask(any(TaskModerationPayload.class))).thenReturn(aiResult);
-    when(decisionEngine.determineStatus(eq(aiResult), anyList())).thenReturn(TaskStatus.AI_APPROVED);
-
-    TaskCreatedEvent event = new TaskCreatedEvent(taskId, true);
-    service.handleTaskCreatedEvent(event);
-
-    verify(aiReviewRepository).save(any(TaskAiReviewEntity.class));
-    verify(taskRepository).save(task);
-    assertEquals(TaskStatus.SEARCHING, task.getStatus());
-    verify(matchingService).dispatchOffers(task, true);
-  }
+  // ─── TEMP: MANUAL_MODERATION_MODE tests ───────────────────────────────────
 
   @Test
-  void handlesTaskCreatedEventAndSendsIllegalTaskToAdminReview() {
-    UUID taskId = UUID.randomUUID();
-    TaskEntity task = new TaskEntity();
-    task.setBuyerId(UUID.randomUUID());
-    task.setTitle("Buy whiskey");
-    task.setDescription("Liquor delivery");
-    task.setStatus(TaskStatus.AI_PENDING);
+  void routesOrdinaryErrandDirectlyToAdminReviewWithoutCallingTheModel() {
+    TaskEntity task = pendingTask("Deliver groceries", "Buy milk, eggs and bread");
+    when(taskRepository.findById(task.getId())).thenReturn(Optional.of(task));
 
-    when(taskRepository.findById(taskId)).thenReturn(Optional.of(task));
-    when(decisionEngine.runLocalPreCheck(any(), any())).thenReturn(Collections.emptyList());
+    service.handleTaskCreatedEvent(new TaskCreatedEvent(task.getId(), true));
 
-    AIReviewResult aiResult = new AIReviewResult(
-        "REVIEW", 95, 80, 40,
-        List.of("Alcohol delivery prohibited"), List.of("ALCOHOL_DELIVERY"), true,
-        "{}", "z-ai/glm-4.7-flash-free", 150L
-    );
-    when(llmClient.evaluateTask(any(TaskModerationPayload.class))).thenReturn(aiResult);
-    when(decisionEngine.determineStatus(eq(aiResult), anyList())).thenReturn(TaskStatus.ADMIN_REVIEW);
-
-    TaskCreatedEvent event = new TaskCreatedEvent(taskId, true);
-    service.handleTaskCreatedEvent(event);
-
-    verify(aiReviewRepository).save(any(TaskAiReviewEntity.class));
-    verify(taskRepository).save(task);
     assertEquals(TaskStatus.ADMIN_REVIEW, task.getStatus());
-    verify(matchingService, never()).dispatchOffers(any(), anyBoolean());
+    verify(llmClient, never()).evaluateTask(any());
+    verify(aiReviewRepository, never()).save(any(TaskAiReviewEntity.class));
+    verify(matchingQueue, never()).enqueueMatchingDispatch(any(), anyBoolean());
+    verify(pushNotifications).notifyBuyerTaskUnderReview(task.getBuyerId(), task);
+  }
+
+  @Test
+  void routesHardPolicyMatchesToAdminReviewInsteadOfAutoCancelling() {
+    TaskEntity task = pendingTask("Party", "Get me some ganja for tonight");
+    when(taskRepository.findById(task.getId())).thenReturn(Optional.of(task));
+
+    service.handleTaskCreatedEvent(new TaskCreatedEvent(task.getId(), true));
+
+    // In manual mode, policy matches are not auto-cancelled; they go to ADMIN_REVIEW for human decision
+    assertEquals(TaskStatus.ADMIN_REVIEW, task.getStatus());
+    verify(llmClient, never()).evaluateTask(any());
+    verify(matchingQueue, never()).enqueueMatchingDispatch(any(), anyBoolean());
+    verify(pushNotifications).notifyBuyerTaskUnderReview(task.getBuyerId(), task);
+  }
+
+  @Test
+  void routesAmbiguousTasksToAdminReviewWithoutCallingModel() {
+    TaskEntity task = pendingTask("Pharmacy", "Buy cough syrup with low alcohol content");
+    when(taskRepository.findById(task.getId())).thenReturn(Optional.of(task));
+
+    service.handleTaskCreatedEvent(new TaskCreatedEvent(task.getId(), true));
+
+    verify(llmClient, never()).evaluateTask(any());
+    assertEquals(TaskStatus.ADMIN_REVIEW, task.getStatus());
+    verify(pushNotifications).notifyBuyerTaskUnderReview(task.getBuyerId(), task);
+  }
+
+  @Test
+  void skipsATaskThatIsNoLongerPending() {
+    TaskEntity task = pendingTask("Cleaning", "Clean my kitchen");
+    task.setStatus(TaskStatus.SEARCHING);
+    when(taskRepository.findById(task.getId())).thenReturn(Optional.of(task));
+
+    service.handleTaskCreatedEvent(new TaskCreatedEvent(task.getId(), true));
+
+    verify(llmClient, never()).evaluateTask(any());
+    verify(matchingQueue, never()).enqueueMatchingDispatch(any(), anyBoolean());
+  }
+
+  // ─── fixtures ─────────────────────────────────────────────────────────────
+
+  private static AIReviewResult approved() {
+    return new AIReviewResult(
+        "APPROVED", 98, 5, 95,
+        List.of("Legitimate errand"), Collections.emptyList(), false,
+        "{}", "gemini-2.5-flash-lite", 120L);
+  }
+
+  private static TaskEntity pendingTask(String title, String description) {
+    TaskEntity task = new TaskEntity();
+    task.setId(UUID.randomUUID());
+    task.setBuyerId(UUID.randomUUID());
+    task.setTitle(title);
+    task.setDescription(description);
+    task.setBudgetPaise(20_000L);
+    task.setStatus(TaskStatus.AI_PENDING);
+    return task;
+  }
+
+  /** In-memory stand-in for the Redis-backed cache, with the same keying rules. */
+  private static final class RecordingCache extends ModerationResultCache {
+    private final Map<String, AIReviewResult> entries = new HashMap<>();
+
+    RecordingCache() {
+      super(null, new ObjectMapper());
+    }
+
+    @Override
+    public Optional<AIReviewResult> get(String title, String description) {
+      return Optional.ofNullable(entries.get(key(title, description)));
+    }
+
+    @Override
+    public void put(String title, String description, AIReviewResult result) {
+      if (result == null) return;
+      if (result.modelUsed() != null && result.modelUsed().startsWith("fallback")) return;
+      entries.put(key(title, description), result);
+    }
+
+    private static String key(String title, String description) {
+      return (title + "|" + description).toLowerCase();
+    }
   }
 }

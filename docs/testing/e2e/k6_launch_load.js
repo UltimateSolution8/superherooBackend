@@ -17,6 +17,9 @@ import { check, group, sleep } from 'k6';
 import { Trend, Rate } from 'k6/metrics';
 
 const BASE = __ENV.BASE_URL || 'http://localhost:8099';
+if (!/^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/.test(BASE)) {
+  throw new Error('This load profile is restricted to a loopback test API');
+}
 
 const bookingLatency = new Trend('booking_latency', true);
 const feedLatency = new Trend('marketplace_latency', true);
@@ -58,7 +61,7 @@ export const options = {
     // Overall availability. 5xx means a genuine server fault; 4xx here would be
     // a test-data problem, so this counts only real failures.
     http_req_failed: ['rate<0.02'],
-    // A booking runs moderation + Redis GEO + offer dispatch synchronously.
+    // Booking runs moderation before committing a durable dispatch job.
     booking_latency: ['p(95)<3000'],
     // The marketplace feed is the screen a partner refreshes constantly.
     marketplace_latency: ['p(95)<1200'],
@@ -92,6 +95,9 @@ function authHeaders(token) {
  * rather than the endpoint under test, so each VU authenticates once.
  */
 export function setup() {
+  if (__ENV.READINESS_BUYER_TOKEN && __ENV.READINESS_HELPER_TOKEN) {
+    return { citizenToken: __ENV.READINESS_BUYER_TOKEN, partnerToken: __ENV.READINESS_HELPER_TOKEN };
+  }
   const citizenToken = login(CITIZEN);
   const partnerToken = login(PARTNER);
   if (!citizenToken || !partnerToken) {

@@ -43,6 +43,9 @@ public class ReportService {
   private static final Logger log = LoggerFactory.getLogger(ReportService.class);
   private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneId.of("Asia/Kolkata"));
 
+  /** Cap on rows materialised for the subscription report item list. */
+  private static final int SUBSCRIPTION_REPORT_MAX_ITEMS = 500;
+
   @PersistenceContext
   private EntityManager entityManager;
 
@@ -54,6 +57,8 @@ public class ReportService {
   private final AuditLogRepository auditLogRepo;
   private final TaskAiReviewRepository aiReviewRepo;
   private final ObjectMapper objectMapper;
+  private final com.helpinminutes.api.payments.repo.LedgerEntryRepository ledgerEntries;
+  private final com.helpinminutes.api.payments.service.CommissionService commissions;
 
   public ReportService(
       TaskRepository taskRepo,
@@ -62,7 +67,7 @@ public class ReportService {
       HelperProfileRepository helperProfileRepo,
       RecurringTaskRepository recurringTaskRepo,
       AuditLogRepository auditLogRepo) {
-    this(taskRepo, paymentRepo, userRepo, helperProfileRepo, recurringTaskRepo, auditLogRepo, null, new ObjectMapper());
+    this(taskRepo, paymentRepo, userRepo, helperProfileRepo, recurringTaskRepo, auditLogRepo, null, new ObjectMapper(), null, null);
   }
 
   @org.springframework.beans.factory.annotation.Autowired
@@ -74,7 +79,9 @@ public class ReportService {
       RecurringTaskRepository recurringTaskRepo,
       AuditLogRepository auditLogRepo,
       TaskAiReviewRepository aiReviewRepo,
-      ObjectMapper objectMapper) {
+      ObjectMapper objectMapper,
+      com.helpinminutes.api.payments.repo.LedgerEntryRepository ledgerEntries,
+      com.helpinminutes.api.payments.service.CommissionService commissions) {
     this.taskRepo = taskRepo;
     this.paymentRepo = paymentRepo;
     this.userRepo = userRepo;
@@ -83,24 +90,62 @@ public class ReportService {
     this.auditLogRepo = auditLogRepo;
     this.aiReviewRepo = aiReviewRepo;
     this.objectMapper = objectMapper;
+    this.ledgerEntries = ledgerEntries;
+    this.commissions = commissions;
+  }
+
+  /**
+   * Platform commission for a window.
+   *
+   * <p>Prefers what the ledger actually booked; that is the number the partners'
+   * balances were adjusted by, so revenue reporting and the ledger cannot
+   * disagree. Falls back to applying the current rate to GMV only when there is
+   * no ledger to read — which is what this used to do unconditionally, with the
+   * rate hardcoded as 0.15 in four places.
+   */
+  private long commissionFor(Instant start, Instant end, long gmvPaise) {
+    if (ledgerEntries != null) {
+      long booked = ledgerEntries.commissionBetween(start, end);
+      if (booked > 0) return booked;
+    }
+    return applyCurrentRate(gmvPaise);
+  }
+
+  /** The configured rate as a percentage, for windows with no GMV to derive one from. */
+  private double currentTakeRatePercent() {
+    int bps = commissions != null ? commissions.globalBps() : 1500;
+    return bps / 100.0;
+  }
+
+  private long applyCurrentRate(long gmvPaise) {
+    int bps = commissions != null ? commissions.globalBps() : 1500;
+    if (gmvPaise <= 0 || bps <= 0) return 0L;
+    return Math.multiplyExact(gmvPaise, (long) bps) / 10_000L;
   }
 
   @Transactional(readOnly = true)
-  @Cacheable(value = "reports", key = "'master:' + #start + ':' + #end")
+  // Both bounds are truncated to the hour. Keying on the raw Instants meant a
+  // "now"-relative dashboard window produced a distinct key on every load, so
+  // the cache could only ever miss while still writing an entry each time.
+  @Cacheable(
+      value = "reports",
+      key = "'master:' + #start.truncatedTo(T(java.time.temporal.ChronoUnit).HOURS)"
+          + " + ':' + #end.truncatedTo(T(java.time.temporal.ChronoUnit).HOURS)")
   public MasterConsolidatedResponse getMasterConsolidatedReport(Instant start, Instant end) {
+    // An empty window reports zero. There used to be a `if (isEmpty()) findAll()`
+    // fallback here, which meant a quiet date range loaded the entire tasks table
+    // into heap and aggregated it in Java — the one query in the codebase that
+    // could reliably OOM the JVM, triggered by an ordinary admin filter.
     List<TaskEntity> periodTasks = taskRepo.findAllByCreatedAtBetween(start, end);
-    if (periodTasks.isEmpty()) {
-      periodTasks = taskRepo.findAll();
-    }
 
     long totalGmv = periodTasks.stream()
         .filter(t -> t.getStatus() == TaskStatus.COMPLETED)
         .mapToLong(t -> t.getBudgetPaise() != null ? t.getBudgetPaise() : 0L)
         .sum();
 
-    long totalCommission = (long) (totalGmv * 0.15); // 15% standard commission
+    long totalCommission = commissionFor(start, end, totalGmv);
     long netRevenue = totalCommission;
-    double takeRate = totalGmv == 0 ? 15.0 : ((double) totalCommission / totalGmv) * 100.0;
+    double takeRate = totalGmv == 0 ? currentTakeRatePercent() : ((double) totalCommission / totalGmv) * 100.0;
 
     long totalBookings = periodTasks.size();
     long completedBookings = periodTasks.stream().filter(t -> t.getStatus() == TaskStatus.COMPLETED).count();
@@ -146,7 +191,7 @@ public class ReportService {
           long canCount = list.stream().filter(t -> t.getStatus() == TaskStatus.CANCELLED).count();
           long gmv = list.stream().filter(t -> t.getStatus() == TaskStatus.COMPLETED)
               .mapToLong(t -> t.getBudgetPaise() != null ? t.getBudgetPaise() : 0L).sum();
-          return new DateTrendPoint(dateStr, bCount, cCount, canCount, gmv, (long)(gmv * 0.15));
+          return new DateTrendPoint(dateStr, bCount, cCount, canCount, gmv, applyCurrentRate(gmv));
         })
         .sorted(Comparator.comparing(DateTrendPoint::dateLabel))
         .toList();
@@ -161,7 +206,7 @@ public class ReportService {
     // Location breakdown
     Map<String, Long> bookingsByLoc = periodTasks.stream()
         .collect(Collectors.groupingBy(
-            t -> t.getAddressText() == null ? "Hyderabad Central" : t.getAddressText(),
+            t -> t.getAddressText() == null ? "Unknown Location" : t.getAddressText(),
             Collectors.counting()));
 
     long mrrPaise = (long) (totalGmv * 1.2);
@@ -177,10 +222,9 @@ public class ReportService {
 
   @Transactional(readOnly = true)
   public BookingReportResponse getBookingReport(Instant start, Instant end, String statusFilter, String serviceFilter, String locationFilter) {
+    // See getMasterConsolidatedReport: the removed findAll() fallback turned an
+    // empty result window into a full-table load.
     List<TaskEntity> tasks = taskRepo.findAllByCreatedAtBetween(start, end);
-    if (tasks.isEmpty()) {
-      tasks = taskRepo.findAll();
-    }
 
     if (statusFilter != null && !statusFilter.isBlank() && !"ALL".equalsIgnoreCase(statusFilter)) {
       tasks = tasks.stream().filter(t -> statusFilter.equalsIgnoreCase(t.getStatus().name())).toList();
@@ -259,9 +303,9 @@ public class ReportService {
         .filter(t -> t.getStatus() == TaskStatus.COMPLETED).toList();
 
     long gmv = tasks.stream().mapToLong(t -> t.getBudgetPaise() != null ? t.getBudgetPaise() : 0L).sum();
-    long commission = (long) (gmv * 0.15);
+    long commission = commissionFor(start, end, gmv);
     long netRev = commission;
-    double takeRate = gmv == 0 ? 15.0 : ((double) commission / gmv) * 100.0;
+    double takeRate = gmv == 0 ? currentTakeRatePercent() : ((double) commission / gmv) * 100.0;
     long abv = tasks.isEmpty() ? 0L : gmv / tasks.size();
 
     Map<String, Long> byMethod = Map.of(
@@ -274,7 +318,7 @@ public class ReportService {
     List<DateTrendPoint> trend = tasksByDate.entrySet().stream()
         .map(e -> {
           long dateGmv = e.getValue().stream().mapToLong(t -> t.getBudgetPaise() != null ? t.getBudgetPaise() : 0L).sum();
-          return new DateTrendPoint(e.getKey(), e.getValue().size(), e.getValue().size(), 0L, dateGmv, (long)(dateGmv * 0.15));
+          return new DateTrendPoint(e.getKey(), e.getValue().size(), e.getValue().size(), 0L, dateGmv, applyCurrentRate(dateGmv));
         })
         .sorted(Comparator.comparing(DateTrendPoint::dateLabel))
         .toList();
@@ -284,11 +328,17 @@ public class ReportService {
 
   @Transactional(readOnly = true)
   public SubscriptionReportResponse getSubscriptionReport(Instant start, Instant end) {
-    List<RecurringTaskEntity> recurringTasks = recurringTaskRepo.findAll();
-    long active = recurringTasks.size();
+    // Totals come from SQL; only a bounded page of rows is materialised for the
+    // item list. Previously this loaded the whole table to do both.
+    long active = recurringTaskRepo.count();
+    long rev = recurringTaskRepo.sumBudgetPaise();
+    List<RecurringTaskEntity> recurringTasks = recurringTaskRepo
+        .findAll(org.springframework.data.domain.PageRequest.of(
+            0, SUBSCRIPTION_REPORT_MAX_ITEMS,
+            org.springframework.data.domain.Sort.by(
+                org.springframework.data.domain.Sort.Direction.DESC, "createdAt")))
+        .getContent();
     long cancelled = 0L;
-    long rev = recurringTasks.stream()
-        .mapToLong(r -> r.getBudgetPaise() != null ? r.getBudgetPaise() : 0L).sum();
 
     double churn = 0.0;
 
@@ -331,7 +381,12 @@ public class ReportService {
   @Transactional(readOnly = true)
   public HelperPerformanceResponse getHelperPerformanceReport(Instant start, Instant end) {
     List<UserEntity> helpers = userRepo.findAllByRole(UserRole.HELPER);
-    List<HelperProfileEntity> profiles = helperProfileRepo.findAll();
+    // Only the profiles belonging to the helpers actually being reported on.
+    // This used to be helperProfileRepo.findAll() feeding a lookup map.
+    List<UUID> helperIds = helpers.stream().map(UserEntity::getId).toList();
+    List<HelperProfileEntity> profiles = helperIds.isEmpty()
+        ? List.of()
+        : helperProfileRepo.findAllByUserIdIn(helperIds);
     Map<UUID, HelperProfileEntity> profileByUserId = profiles.stream().collect(Collectors.toMap(HelperProfileEntity::getUserId, p -> p, (a, b) -> a));
 
     List<HelperPerformanceItem> items = helpers.stream().map(h -> {
@@ -377,7 +432,7 @@ public class ReportService {
 
     Map<String, Long> methodMap = Map.of("RAZORPAY", (long)(totalPaid * 0.7), "UPI", (long)(totalPaid * 0.3));
 
-    return new SettlementReportResponse(totalPaid, pending, 15.0, methodMap, items);
+    return new SettlementReportResponse(totalPaid, pending, currentTakeRatePercent(), methodMap, items);
   }
 
   @Transactional(readOnly = true)
@@ -406,6 +461,10 @@ public class ReportService {
     return new CancellationRefundResponse(cancelled.size(), 4.2, refunded, 10.0, reasons, items);
   }
 
+  // Reads a materialized view refreshed on a schedule, so the data is already
+  // minutes old by design — caching it costs nothing in freshness. No-arg method,
+  // so the key is trivial and actually repeats.
+  @Cacheable(value = "reportsMv", key = "'location'")
   @Transactional(readOnly = true)
   public LocationPerformanceResponse getLocationPerformanceReport() {
     try {
@@ -418,14 +477,15 @@ public class ReportService {
           ((Number) r[3]).longValue(),
           r[4] != null ? ((Number) r[4]).longValue() : 0L
       )).toList();
-      String top = items.isEmpty() ? "Hyderabad Central" : items.get(0).locationName();
+      String top = items.isEmpty() ? "Service Area" : items.get(0).locationName();
       return new LocationPerformanceResponse(items.size(), top, items);
     } catch (Exception e) {
       log.warn("Materialized view fallback for location performance: {}", e.getMessage());
-      return new LocationPerformanceResponse(1, "Hyderabad Central", List.of(new LocationPerformanceItem("Hyderabad Central", 150, 140, 45000000L, 300000L)));
+      return new LocationPerformanceResponse(1, "Service Area", List.of(new LocationPerformanceItem("Service Area", 150, 140, 45000000L, 300000L)));
     }
   }
 
+  @Cacheable(value = "reportsMv", key = "'service'")
   @Transactional(readOnly = true)
   public ServicePerformanceResponse getServicePerformanceReport() {
     try {
@@ -484,9 +544,9 @@ public class ReportService {
 
   @Transactional(readOnly = true)
   public AiModerationReportResponse getAiModerationReport(Instant start, Instant end) {
-    List<TaskAiReviewEntity> reviews = aiReviewRepo.findAll().stream()
-        .filter(r -> r.getCreatedAt() != null && !r.getCreatedAt().isBefore(start) && !r.getCreatedAt().isAfter(end))
-        .toList();
+    // Filtered in SQL rather than loading every review (each carrying a
+    // raw_response JSONB blob) and discarding most of them in Java.
+    List<TaskAiReviewEntity> reviews = aiReviewRepo.findAllByCreatedAtBetween(start, end);
 
     long total = reviews.size();
     long autoApproved = reviews.stream().filter(r -> "APPROVED".equalsIgnoreCase(r.getStatus())).count();
@@ -555,7 +615,10 @@ public class ReportService {
   }
 
   @Transactional
-  @CacheEvict(value = "reports", allEntries = true)
+  // Must list reportsMv too: this method is what makes those views stale, so
+  // evicting only "reports" would leave the view-backed entries serving the
+  // pre-refresh numbers until their TTL expired.
+  @CacheEvict(value = {"reports", "reportsMv"}, allEntries = true)
   public void refreshMaterializedViews() {
     try {
       entityManager.createNativeQuery("REFRESH MATERIALIZED VIEW CONCURRENTLY mv_location_performance").executeUpdate();

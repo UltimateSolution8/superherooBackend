@@ -4,7 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.helpinminutes.api.matching.MatchingService;
+import com.helpinminutes.api.notifications.service.NotificationQueueService;
 import com.helpinminutes.api.moderation.dto.AdminModerationDetailDto;
 import com.helpinminutes.api.moderation.dto.AdminModerationTaskDto;
 import com.helpinminutes.api.moderation.service.AdminModerationService;
@@ -32,7 +32,7 @@ class AdminModerationServiceTest {
   private TaskAiReviewRepository aiReviewRepository;
   private TaskAuditLogRepository auditLogRepository;
   private UserRepository userRepository;
-  private MatchingService matchingService;
+  private NotificationQueueService matchingQueue;
   private ObjectMapper objectMapper;
   private AdminModerationService adminModerationService;
 
@@ -42,7 +42,7 @@ class AdminModerationServiceTest {
     aiReviewRepository = mock(TaskAiReviewRepository.class);
     auditLogRepository = mock(TaskAuditLogRepository.class);
     userRepository = mock(UserRepository.class);
-    matchingService = mock(MatchingService.class);
+    matchingQueue = mock(NotificationQueueService.class);
     objectMapper = new ObjectMapper();
 
     adminModerationService = new AdminModerationService(
@@ -50,7 +50,7 @@ class AdminModerationServiceTest {
         aiReviewRepository,
         auditLogRepository,
         userRepository,
-        matchingService,
+        matchingQueue,
         objectMapper
     );
   }
@@ -84,8 +84,11 @@ class AdminModerationServiceTest {
     aiReview.setModel("moonshotai/kimi-k3-free");
 
     when(taskRepository.findByStatus(eq(TaskStatus.ADMIN_REVIEW), any())).thenReturn(new PageImpl<>(List.of(task)));
-    when(userRepository.findById(buyerId)).thenReturn(Optional.of(buyer));
-    when(aiReviewRepository.findTopByTaskIdOrderByCreatedAtDesc(taskId)).thenReturn(Optional.of(aiReview));
+    // The queue batches both lookups across the whole page rather than issuing
+    // two queries per row.
+    when(userRepository.findAllById(anyIterable())).thenReturn(List.of(buyer));
+    when(aiReviewRepository.findByTaskIdInOrderByCreatedAtDesc(anyCollection()))
+        .thenReturn(List.of(aiReview));
 
     Page<AdminModerationTaskDto> page = adminModerationService.getModerationQueue("ADMIN_REVIEW", PageRequest.of(0, 10));
 
@@ -122,6 +125,8 @@ class AdminModerationServiceTest {
     aiReview.setRawResponse("{\"status\":\"REVIEW\"}");
 
     when(taskRepository.findById(taskId)).thenReturn(Optional.of(task));
+    // Single-task detail, so these stay per-row lookups — only the paginated
+    // queue was batched.
     when(userRepository.findById(buyerId)).thenReturn(Optional.of(buyer));
     when(aiReviewRepository.findTopByTaskIdOrderByCreatedAtDesc(taskId)).thenReturn(Optional.of(aiReview));
     when(auditLogRepository.findByTaskIdOrderByTimestampDesc(taskId)).thenReturn(List.of());
@@ -149,7 +154,7 @@ class AdminModerationServiceTest {
     verify(taskRepository).save(task);
     assertEquals(TaskStatus.SEARCHING, task.getStatus());
     verify(auditLogRepository).save(any(TaskAuditLogEntity.class));
-    verify(matchingService).dispatchOffers(task, true);
+    verify(matchingQueue).enqueueMatchingDispatch(task);
     assertNotNull(result);
   }
 
@@ -196,7 +201,91 @@ class AdminModerationServiceTest {
     assertEquals("Cleaned Title", task.getTitle());
     assertEquals("Cleaned Description without phone number", task.getDescription());
     assertEquals(TaskStatus.SEARCHING, task.getStatus());
-    verify(matchingService).dispatchOffers(task, true);
+    verify(matchingQueue).enqueueMatchingDispatch(task);
     assertNotNull(result);
+  }
+
+  @Test
+  void approveAndAssignTaskAssignsDirectlyToHelperAndNotifies() {
+    UUID taskId = UUID.randomUUID();
+    UUID buyerId = UUID.randomUUID();
+    UUID helperId = UUID.randomUUID();
+    TaskEntity task = new TaskEntity();
+    task.setId(taskId);
+    task.setBuyerId(buyerId);
+    task.setTitle("Direct assign task");
+    task.setStatus(TaskStatus.ADMIN_REVIEW);
+
+    UserEntity helper = new UserEntity();
+    helper.setId(helperId);
+    helper.setRole(com.helpinminutes.api.users.model.UserRole.HELPER);
+
+    com.helpinminutes.api.helpers.model.HelperProfileEntity profile = new com.helpinminutes.api.helpers.model.HelperProfileEntity();
+    profile.setUserId(helperId);
+    profile.setKycStatus(com.helpinminutes.api.helpers.model.HelperKycStatus.APPROVED);
+
+    com.helpinminutes.api.helpers.repo.HelperProfileRepository helperProfiles = mock(com.helpinminutes.api.helpers.repo.HelperProfileRepository.class);
+    com.helpinminutes.api.realtime.RealtimePublisher realtime = mock(com.helpinminutes.api.realtime.RealtimePublisher.class);
+
+    AdminModerationService serviceWithHelpers = new AdminModerationService(
+        taskRepository,
+        aiReviewRepository,
+        auditLogRepository,
+        userRepository,
+        matchingQueue,
+        objectMapper,
+        helperProfiles,
+        realtime
+    );
+
+    when(taskRepository.findById(taskId)).thenReturn(Optional.of(task));
+    when(userRepository.findById(helperId)).thenReturn(Optional.of(helper));
+    when(helperProfiles.findById(helperId)).thenReturn(Optional.of(profile));
+
+    AdminModerationTaskDto result = serviceWithHelpers.approveAndAssignTask(
+        taskId, helperId, "admin_user", "Assigned directly to helper"
+    );
+
+    verify(taskRepository).save(task);
+    assertEquals(TaskStatus.ASSIGNED, task.getStatus());
+    assertEquals(helperId, task.getAssignedHelperId());
+    verify(matchingQueue).enqueueTaskOffered(List.of(helperId), task);
+    verify(realtime).publish(eq("task_assigned"), anyMap());
+    assertNotNull(result);
+  }
+
+  @Test
+  void listApprovedHelpersReturnsOnlyKycApprovedHelpers() {
+    UUID helperId = UUID.randomUUID();
+    com.helpinminutes.api.helpers.model.HelperProfileEntity profile = new com.helpinminutes.api.helpers.model.HelperProfileEntity();
+    profile.setUserId(helperId);
+    profile.setKycStatus(com.helpinminutes.api.helpers.model.HelperKycStatus.APPROVED);
+
+    UserEntity user = new UserEntity();
+    user.setId(helperId);
+    user.setDisplayName("Approved Hero");
+    user.setPhone("+919999988888");
+
+    com.helpinminutes.api.helpers.repo.HelperProfileRepository helperProfiles = mock(com.helpinminutes.api.helpers.repo.HelperProfileRepository.class);
+    when(helperProfiles.findAllByKycStatusOrderByCreatedAtAsc(com.helpinminutes.api.helpers.model.HelperKycStatus.APPROVED))
+        .thenReturn(List.of(profile));
+    when(userRepository.findAllById(anyCollection())).thenReturn(List.of(user));
+
+    AdminModerationService serviceWithHelpers = new AdminModerationService(
+        taskRepository,
+        aiReviewRepository,
+        auditLogRepository,
+        userRepository,
+        matchingQueue,
+        objectMapper,
+        helperProfiles,
+        mock(com.helpinminutes.api.realtime.RealtimePublisher.class)
+    );
+
+    List<java.util.Map<String, Object>> helpers = serviceWithHelpers.listApprovedHelpers();
+    assertEquals(1, helpers.size());
+    assertEquals(helperId.toString(), helpers.get(0).get("helperId"));
+    assertEquals("Approved Hero", helpers.get(0).get("name"));
+    assertEquals("+919999988888", helpers.get(0).get("phone"));
   }
 }
