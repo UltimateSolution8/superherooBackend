@@ -32,6 +32,11 @@ public interface TaskRepository extends JpaRepository<TaskEntity, UUID> {
               and t.assignedHelperId is null
               and t.buyerId <> :helperId
               and (t.scheduledAt is null or t.scheduledAt <= :now)
+              and not exists (
+                select 1 from TaskOfferEntity o where o.taskId = t.id and o.helperId = :helperId
+                  and (o.status <> com.helpinminutes.api.tasks.model.TaskOfferStatus.OFFERED
+                    or o.expiresAt <= :now)
+              )
               and t.lat between :minLat and :maxLat
               and t.lng between :minLng and :maxLng
             order by t.createdAt desc
@@ -64,6 +69,8 @@ public interface TaskRepository extends JpaRepository<TaskEntity, UUID> {
     long countByBuyerIdAndStatus(UUID buyerId, TaskStatus status);
 
     boolean existsByAssignedHelperIdAndStatusIn(UUID helperId, Collection<TaskStatus> statuses);
+
+    boolean existsByBuyerIdAndStatusIn(UUID buyerId, Collection<TaskStatus> statuses);
 
     boolean existsByAssignedHelperIdAndStatusInAndIdNot(UUID helperId, Collection<TaskStatus> statuses, UUID excludeTaskId);
 

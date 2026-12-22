@@ -8,6 +8,7 @@ import com.helpinminutes.api.errors.ConflictException;
 import com.helpinminutes.api.errors.ForbiddenException;
 import com.helpinminutes.api.errors.NotFoundException;
 import com.helpinminutes.api.helpers.presence.HelperPresenceService;
+import com.helpinminutes.api.users.model.UserStatus;
 import com.helpinminutes.api.matching.MatchingService;
 import com.helpinminutes.api.notifications.service.NotificationQueueService;
 import com.helpinminutes.api.notifications.service.PushNotificationService;
@@ -559,6 +560,9 @@ public class TaskService {
   public TaskResponse acceptTask(UUID helperId, UUID taskId) {
     UserEntity helperUser = users.findByIdForUpdate(helperId)
         .orElseThrow(() -> new ForbiddenException("Helper not found"));
+    if (helperUser.getStatus() != UserStatus.ACTIVE) {
+      throw new ForbiddenException("Helper account is not active");
+    }
     requireVerifiedEmailForLaunchAction(helperUser);
 
     var profile = helperProfiles.findById(helperId)
@@ -567,7 +571,7 @@ public class TaskService {
       throw new ForbiddenException("KYC verification is required to accept tasks");
     }
 
-    TaskEntity task = tasks.findById(taskId)
+    TaskEntity task = tasks.findByIdForUpdate(taskId)
         .orElseThrow(() -> new NotFoundException("Task not found"));
 
     // If task is already assigned to this helper (e.g. direct admin assignment or idempotent retry):
@@ -589,6 +593,10 @@ public class TaskService {
     }
 
     Instant now = Instant.now();
+    var state = presence.getHelperState(helperId);
+    if (!HelperPresenceService.isFreshAndOnline(state, props.matching().helperStaleAfterSeconds(), now.toEpochMilli())) {
+      throw new ForbiddenException("Go online and update your location before accepting a task");
+    }
     var offerOpt = offers.findByTaskIdAndHelperId(taskId, helperId);
     if (offerOpt.isPresent()) {
       var offer = offerOpt.get();
@@ -615,11 +623,6 @@ public class TaskService {
       profile.setOffersAccepted(profile.getOffersAccepted() + 1);
       helperProfiles.save(profile);
     } else {
-      var state = presence.getHelperState(helperId);
-      if (state == null || !"1".equals(state.online()) || state.lastSeenEpochMs() == null) {
-        throw new ForbiddenException("Helper location is not available");
-      }
-
       // Walk-up claim from the pull feed: no offer row exists, so the distance
       // check is the only gate. Bounded by the pull-feed radius, not by a push
       // wave — a partner who can see a job in their list must be able to take it,
@@ -671,7 +674,7 @@ public class TaskService {
    */
   @Transactional
   public void declineOffer(UUID helperId, UUID taskId) {
-    TaskEntity task = tasks.findById(taskId)
+    TaskEntity task = tasks.findByIdForUpdate(taskId)
         .orElseThrow(() -> new NotFoundException("Task not found"));
 
     int responded = offers.respond(
@@ -692,28 +695,11 @@ public class TaskService {
 
   @Transactional
   public TaskResponse updateStatusAsHelper(UUID helperId, UUID taskId, TaskStatus newStatus, String otp) {
-    TaskEntity task = tasks.findById(taskId)
+    TaskEntity task = tasks.findByIdForUpdate(taskId)
         .orElseThrow(() -> new NotFoundException("Task not found"));
 
     if (task.getAssignedHelperId() == null || !task.getAssignedHelperId().equals(helperId)) {
-      // If helper received an active offer for this task, auto-assign upon marking arrived/started
-      var offerOpt = offers.findByTaskIdAndHelperId(taskId, helperId);
-      if (offerOpt.isPresent()
-          && (offerOpt.get().getStatus() == TaskOfferStatus.OFFERED || offerOpt.get().getStatus() == TaskOfferStatus.ACCEPTED)
-          && !offerOpt.get().getExpiresAt().isBefore(Instant.now())) {
-        int updated = tasks.assignIfUnassigned(taskId, helperId, TaskStatus.SEARCHING, TaskStatus.ASSIGNED);
-        if (updated > 0 || helperId.equals(task.getAssignedHelperId())) {
-          offers.respond(taskId, helperId, TaskOfferStatus.OFFERED, TaskOfferStatus.ACCEPTED, Instant.now());
-          offers.expireOthers(taskId, TaskOfferStatus.OFFERED, TaskOfferStatus.EXPIRED, helperId);
-          task.setAssignedHelperId(helperId);
-          task.setStatus(TaskStatus.ASSIGNED);
-          paymentLifecycle.bindHelper(taskId, helperId);
-        } else {
-          throw new ForbiddenException("Task already assigned to another helper");
-        }
-      } else {
-        throw new ForbiddenException("Not assigned to this task");
-      }
+      throw new ForbiddenException("Not assigned to this task");
     }
 
     TaskStatus current = task.getStatus();
@@ -776,9 +762,7 @@ public class TaskService {
 
     if (newStatus == TaskStatus.COMPLETED) {
       paymentLifecycle.releaseTaskEarning(task);
-      // Books the partner's earning and the platform's commission. Runs in its own
-      // transaction and swallows a duplicate, so it can neither roll back the
-      // completion nor double-count a retry.
+      // Offline earnings are posted when receipt is confirmed, not at completion.
       if (ledger != null) ledger.recordTaskCompletion(task);
       notificationQueue.enqueueTaskCompleted(task.getBuyerId(), task);
       invoiceEmail.sendInvoiceEmailAsync(task);
@@ -820,7 +804,7 @@ public class TaskService {
 
   @Transactional
   public TaskResponse cancelTask(UUID userId, UserRole role, UUID taskId, String reason) {
-    TaskEntity task = tasks.findById(taskId)
+    TaskEntity task = tasks.findByIdForUpdate(taskId)
         .orElseThrow(() -> new NotFoundException("Task not found"));
 
     TaskStatus status = task.getStatus();
@@ -1043,7 +1027,11 @@ public class TaskService {
     }
 
     var state = presence.getHelperState(helperId);
-    if (state == null || !"1".equals(state.online()) || state.lastSeenEpochMs() == null) {
+    Instant now = Instant.now();
+    if (!HelperPresenceService.isFreshAndOnline(state, props.matching().helperStaleAfterSeconds(), now.toEpochMilli())) {
+      return AvailableTasks.empty();
+    }
+    if (helperProfiles.findOfferEligibleIds(java.util.List.of(helperId)).isEmpty()) {
       return AvailableTasks.empty();
     }
 
@@ -1051,7 +1039,6 @@ public class TaskService {
       return AvailableTasks.empty();
     }
 
-    Instant now = Instant.now();
     double radiusMeters = props.matching().pullFeedRadiusMeters();
     GeoUtils.BoundingBox box = GeoUtils.boundingBox(state.lat(), state.lng(), radiusMeters);
 

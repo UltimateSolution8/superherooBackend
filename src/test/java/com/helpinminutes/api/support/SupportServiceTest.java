@@ -35,6 +35,7 @@ class SupportServiceTest {
     SupportTicketRepository tickets = mock(SupportTicketRepository.class);
     SupportMessageRepository messages = mock(SupportMessageRepository.class);
     UserRepository users = mock(UserRepository.class);
+    when(users.findByIdForUpdate(any())).thenReturn(Optional.of(new com.helpinminutes.api.users.model.UserEntity()));
     SupportAiService ai = mock(SupportAiService.class);
     TaskRepository tasks = mock(TaskRepository.class);
     List<SupportMessageEntity> savedMessages = new ArrayList<>();

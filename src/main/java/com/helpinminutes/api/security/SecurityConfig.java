@@ -26,6 +26,7 @@ public class SecurityConfig {
   public SecurityFilterChain securityFilterChain(
       HttpSecurity http,
       JwtService jwtService,
+      TokenRevocationCache revocationCache,
       StringRedisTemplate redis,
       com.helpinminutes.api.appversion.AppVersionService appVersions) throws Exception {
     http
@@ -54,7 +55,7 @@ public class SecurityConfig {
             new com.helpinminutes.api.appversion.AppVersionGateFilter(appVersions),
             UsernamePasswordAuthenticationFilter.class)
         .addFilterBefore(new RateLimitFilter(redis), UsernamePasswordAuthenticationFilter.class)
-        .addFilterBefore(new JwtAuthenticationFilter(jwtService), UsernamePasswordAuthenticationFilter.class);
+        .addFilterBefore(new JwtAuthenticationFilter(jwtService, revocationCache), UsernamePasswordAuthenticationFilter.class);
 
     return http.build();
   }

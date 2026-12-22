@@ -82,6 +82,21 @@ class AppVersionServiceTest {
   }
 
   @Test
+  void iosPolicyNeverInheritsPlayStoreOrAnUnconfiguredMinimum() {
+    String iosBuyer = "https://apps.apple.com/in/app/superherooo/id123456789";
+    String android = "https://play.google.com/store/apps/details?id=com.helpinminutes.citizen";
+    var service = withVersions(new AppProperties.AppVersions("4.0", null, null, null, null, null,
+        android, null, null, "update", new AppProperties.AppVersions.IosAppVersions("2.0", "3.0", null, null, iosBuyer, android)));
+
+    assertEquals(iosBuyer, service.policyFor("ios", "buyer").storeUrl());
+    assertTrue(service.isBelowMinimum("ios", "buyer", "1.5"));
+    assertFalse(service.isBelowMinimum("ios", "buyer", "2.5"));
+    assertFalse(service.isBelowMinimum("ios", "helper", "1.0"));
+    assertTrue(service.isBelowMinimum("buyer", "2.5"));
+    assertEquals(android, service.policyFor("buyer").storeUrl());
+  }
+
+  @Test
   void unknownVariantFallsBackToTheCitizenApp() {
     assertEquals("buyer", AppVersionService.normalizeVariant(null));
     assertEquals("buyer", AppVersionService.normalizeVariant("something-else"));

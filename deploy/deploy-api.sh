@@ -12,7 +12,7 @@
 #
 set -euo pipefail
 
-HOST="${API_HOST:-root@142.93.208.120}"
+HOST="${API_HOST:-root@157.245.101.57}"
 REMOTE_DIR="${API_REMOTE_DIR:-/opt/superheroo}"
 JAR="$(cd "$(dirname "$0")/.." && pwd)/target/api-0.1.0.jar"
 # Seconds to wait for the app to answer. A cold boot on this box is Flyway

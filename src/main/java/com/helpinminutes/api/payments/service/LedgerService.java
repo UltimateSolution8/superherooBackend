@@ -8,9 +8,6 @@ import com.helpinminutes.api.payments.repo.LedgerEntryRepository;
 import com.helpinminutes.api.tasks.model.TaskEntity;
 import java.util.List;
 import java.util.UUID;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
@@ -51,7 +48,6 @@ import org.springframework.transaction.annotation.Transactional;
  */
 @Service
 public class LedgerService {
-  private static final Logger log = LoggerFactory.getLogger(LedgerService.class);
 
   private static final int BPS_DIVISOR = 10_000;
 
@@ -82,7 +78,8 @@ public class LedgerService {
   public long commissionPaise(long grossPaise, int bps) {
     if (grossPaise <= 0) return 0L;
     if (bps <= 0) return 0L;
-    return Math.multiplyExact(grossPaise, (long) bps) / BPS_DIVISOR;
+    return Math.multiplyExact(grossPaise / BPS_DIVISOR, bps)
+        + (grossPaise % BPS_DIVISOR) * bps / BPS_DIVISOR;
   }
 
   /** The rate that applies to a partner and category, in basis points. */
@@ -90,16 +87,27 @@ public class LedgerService {
     return commissions.resolveBps(helperId, category);
   }
 
-  /**
-   * Books a completed task.
-   *
-   * <p>Runs in its own transaction: the booking must not be able to roll back the
-   * completion that triggered it. A partner who finished the job has finished it
-   * even if the ledger write loses a race, and the missing entry is recoverable —
-   * an unmarked completion is not.
-   */
-  @Transactional(propagation = Propagation.REQUIRES_NEW)
+  /** Completion releases a funded prepaid booking, but does not prove offline payment. */
+  @Transactional(propagation = Propagation.MANDATORY)
   public void recordTaskCompletion(TaskEntity task) {
+    if (task != null && task.getPaymentCollectionMode() == PaymentCollectionMode.ONLINE_PREPAID) {
+      recordSettlement(task, false);
+    }
+  }
+
+  /** Called under the task lock in the same transaction as the offline receipt. */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public void recordDirectPayment(TaskEntity task) {
+    recordSettlement(task, true);
+  }
+
+  /** Called only after server-side provider verification on a completed pay-later task. */
+  @Transactional(propagation = Propagation.MANDATORY)
+  public void recordVerifiedPostpaidPayment(TaskEntity task) {
+    recordSettlement(task, false);
+  }
+
+  private void recordSettlement(TaskEntity task, boolean collectedDirectly) {
     if (!props.payments().ledgerEnabled()) return;
     if (task == null || task.getAssignedHelperId() == null) return;
 
@@ -112,26 +120,14 @@ public class LedgerService {
     // API and starts working the moment tasks gain a category.
     int bps = commissions.resolveBps(helperId, null);
     long commission = commissionPaise(gross, bps);
-    boolean collectedDirectly =
-        task.getPaymentCollectionMode() != PaymentCollectionMode.ONLINE_PREPAID;
-
-    try {
-      append(helperId, LedgerEntryType.EARNING, gross, task.getId(),
-          "Completed: " + safeTitle(task));
-      if (commission > 0) {
-        // The rate is stored on the entry as well as applied, so a historical row
-        // is self-describing and does not have to be re-derived from the settings
-        // table as it stood at the time.
-        append(helperId, LedgerEntryType.COMMISSION, -commission, task.getId(),
-            "Platform commission at " + bps / 100.0 + "%", bps);
-      }
-      if (collectedDirectly) {
-        append(helperId, LedgerEntryType.DIRECT_COLLECTION, -gross, task.getId(),
-            "Collected from the citizen directly");
-      }
-    } catch (DataIntegrityViolationException e) {
-      // The unique index did its job: this task was already booked. Not an error.
-      log.debug("Ledger entries for task {} already exist", task.getId());
+    append(helperId, LedgerEntryType.EARNING, gross, task.getId(), "Completed: " + safeTitle(task));
+    if (commission > 0) {
+      append(helperId, LedgerEntryType.COMMISSION, -commission, task.getId(),
+          "Platform commission at " + bps / 100.0 + "%", bps);
+    }
+    if (collectedDirectly) {
+      append(helperId, LedgerEntryType.DIRECT_COLLECTION, -gross, task.getId(),
+          "Collected from the citizen directly");
     }
   }
 

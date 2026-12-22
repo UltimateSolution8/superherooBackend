@@ -130,7 +130,8 @@ class PaymentServiceTest {
         new ObjectMapper(),
         manager,
         mock(PaymentLifecycleService.class),
-        onlinePaymentsEnabled());
+        onlinePaymentsEnabled(),
+        mock(LedgerService.class));
     when(payments.save(any(PaymentEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
     when(attempts.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
   }

@@ -42,4 +42,8 @@ public interface SavedAddressRepository extends JpaRepository<SavedAddressEntity
   @Query("update SavedAddressEntity a set a.defaultAddress = false, a.updatedAt = CURRENT_TIMESTAMP "
       + "where a.userId = :userId and a.defaultAddress = true and a.id <> :keepId")
   int clearDefaultExcept(@Param("userId") UUID userId, @Param("keepId") UUID keepId);
+
+  @Modifying
+  @Query("delete from SavedAddressEntity a where a.userId = :userId")
+  int deleteByUserId(@Param("userId") UUID userId);
 }

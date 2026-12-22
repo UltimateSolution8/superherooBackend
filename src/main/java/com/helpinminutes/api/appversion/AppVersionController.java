@@ -26,6 +26,6 @@ public class AppVersionController {
   public AppVersionDtos.VersionPolicy version(
       @RequestParam(required = false, defaultValue = "android") String platform,
       @RequestParam(required = false, defaultValue = "buyer") String variant) {
-    return versions.policyFor(variant);
+    return versions.policyFor(platform, variant);
   }
 }

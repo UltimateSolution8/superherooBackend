@@ -61,7 +61,13 @@ public class JwtService {
         .compact();
   }
 
+  public record ParsedAccessToken(UserPrincipal principal, Instant issuedAt) {}
+
   public UserPrincipal parseAccessToken(String token) {
+    return parseAccessTokenClaims(token).principal();
+  }
+
+  public ParsedAccessToken parseAccessTokenClaims(String token) {
     Jws<Claims> jws = Jwts.parser().verifyWith(accessKey).build().parseSignedClaims(token);
     Claims c = jws.getPayload();
     if (!"access".equals(c.get("type", String.class))) {
@@ -69,7 +75,8 @@ public class JwtService {
     }
     UUID userId = UUID.fromString(c.getSubject());
     UserRole role = UserRole.valueOf(c.get("role", String.class));
-    return new UserPrincipal(userId, role);
+    Instant issuedAt = c.getIssuedAt() != null ? c.getIssuedAt().toInstant() : null;
+    return new ParsedAccessToken(new UserPrincipal(userId, role), issuedAt);
   }
 
   public UserPrincipal parseRefreshToken(String token) {

@@ -17,4 +17,9 @@ public interface RecurringTaskRepository extends JpaRepository<RecurringTaskEnti
     @org.springframework.data.jpa.repository.Query(
         "select coalesce(sum(r.budgetPaise), 0) from RecurringTaskEntity r")
     long sumBudgetPaise();
+
+    @org.springframework.data.jpa.repository.Modifying
+    @org.springframework.data.jpa.repository.Query(
+        "delete from RecurringTaskEntity r where r.buyerId = :buyerId")
+    int deleteAllByBuyerId(@org.springframework.data.repository.query.Param("buyerId") UUID buyerId);
 }

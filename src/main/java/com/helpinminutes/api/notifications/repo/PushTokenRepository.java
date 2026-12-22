@@ -24,4 +24,9 @@ public interface PushTokenRepository extends JpaRepository<PushTokenEntity, UUID
   @org.springframework.data.jpa.repository.Query(
       "delete from PushTokenEntity p where p.lastSeenAt < :cutoff")
   int deleteStaleBefore(@org.springframework.data.repository.query.Param("cutoff") Instant cutoff);
+
+  @org.springframework.data.jpa.repository.Modifying
+  @org.springframework.data.jpa.repository.Query(
+      "delete from PushTokenEntity p where p.userId = :userId")
+  int deleteByUserId(@org.springframework.data.repository.query.Param("userId") UUID userId);
 }

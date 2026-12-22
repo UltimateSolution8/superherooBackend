@@ -9,8 +9,10 @@ import com.helpinminutes.api.users.repo.UserRepository;
 import com.helpinminutes.api.users.service.EmailVerificationService;
 import com.helpinminutes.api.auth.service.OtpService;
 import com.helpinminutes.api.storage.SupabaseStorageService;
+import com.helpinminutes.api.users.service.AccountDeletionService;
 import java.util.UUID;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -31,14 +33,21 @@ public class MeController {
   private final OtpService otpService;
   private final SupabaseStorageService storage;
   private final com.helpinminutes.api.appversion.AppVersionService appVersions;
+  private final AccountDeletionService accountDeletion;
 
-  public MeController(UserRepository users, EmailVerificationService emailVerificationService, AppProperties props, OtpService otpService, SupabaseStorageService storage, com.helpinminutes.api.appversion.AppVersionService appVersions) {
+  public MeController(UserRepository users, EmailVerificationService emailVerificationService, AppProperties props, OtpService otpService, SupabaseStorageService storage, com.helpinminutes.api.appversion.AppVersionService appVersions, AccountDeletionService accountDeletion) {
     this.users = users;
     this.emailVerificationService = emailVerificationService;
     this.props = props;
     this.otpService = otpService;
     this.storage = storage;
     this.appVersions = appVersions;
+    this.accountDeletion = accountDeletion;
+  }
+
+  @DeleteMapping("/me")
+  public AccountDeletionService.DeleteAccountResponse deleteMe(@AuthenticationPrincipal UserPrincipal principal) {
+    return accountDeletion.deleteSelf(principal.userId());
   }
 
   @GetMapping("/me")

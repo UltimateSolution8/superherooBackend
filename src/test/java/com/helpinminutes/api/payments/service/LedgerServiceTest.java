@@ -104,7 +104,12 @@ class LedgerServiceTest {
 
   @Test
   void aCashJobLeavesThePartnerOwingTheCommission() {
-    ledger.recordTaskCompletion(task(PaymentCollectionMode.PAY_AFTER_SERVICE));
+    TaskEntity task = task(PaymentCollectionMode.PAY_AFTER_SERVICE);
+    ledger.recordTaskCompletion(task);
+    assertTrue(saved.isEmpty());
+
+    ledger.recordDirectPayment(task);
+    ledger.recordDirectPayment(task);
 
     assertEquals(3, saved.size());
     assertEquals(GROSS, amountOf(LedgerEntryType.EARNING));

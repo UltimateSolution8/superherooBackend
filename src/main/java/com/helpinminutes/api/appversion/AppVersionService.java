@@ -1,6 +1,7 @@
 package com.helpinminutes.api.appversion;
 
 import com.helpinminutes.api.config.AppProperties;
+import java.net.URI;
 import org.springframework.stereotype.Service;
 
 /**
@@ -22,8 +23,23 @@ public class AppVersionService {
   }
 
   public AppVersionDtos.VersionPolicy policyFor(String variantRaw) {
+    return policyFor("android", variantRaw);
+  }
+
+  public AppVersionDtos.VersionPolicy policyFor(String platform, String variantRaw) {
     String variant = normalizeVariant(variantRaw);
     AppProperties.AppVersions versions = props.appVersions();
+    if ("ios".equalsIgnoreCase(platform)) {
+      var ios = versions.ios();
+      if (ios == null || "mediator".equals(variant)) {
+        return new AppVersionDtos.VersionPolicy(null, null, null, null);
+      }
+      boolean helper = "helper".equals(variant);
+      String storeUrl = appStoreUrl(helper ? ios.storeUrlHelper() : ios.storeUrlBuyer());
+      return new AppVersionDtos.VersionPolicy(
+          storeUrl == null ? null : blankToNull(helper ? ios.minHelper() : ios.minBuyer()),
+          blankToNull(helper ? ios.latestHelper() : ios.latestBuyer()), storeUrl, null);
+    }
 
     String minimum = switch (variant) {
       case "helper" -> versions.minHelper();
@@ -53,7 +69,11 @@ public class AppVersionService {
    * the web clients, which send no version at all.
    */
   public boolean isBelowMinimum(String variant, String clientVersion) {
-    String minimum = policyFor(variant).minimumVersion();
+    return isBelowMinimum("android", variant, clientVersion);
+  }
+
+  public boolean isBelowMinimum(String platform, String variant, String clientVersion) {
+    String minimum = policyFor(platform, variant).minimumVersion();
     if (minimum == null || clientVersion == null || clientVersion.isBlank()) return false;
     Integer comparison = compareVersions(clientVersion, minimum);
     return comparison != null && comparison < 0;
@@ -105,5 +125,18 @@ public class AppVersionService {
 
   private static String blankToNull(String value) {
     return value == null || value.isBlank() ? null : value;
+  }
+
+  private static String appStoreUrl(String url) {
+    if (blankToNull(url) == null) return null;
+    try {
+      var uri = URI.create(url.trim());
+      return "https".equalsIgnoreCase(uri.getScheme()) && "apps.apple.com".equalsIgnoreCase(uri.getHost())
+          && uri.getUserInfo() == null && uri.getPort() == -1
+          && uri.getPath() != null && uri.getPath().matches("/(?:[a-z]{2}/)?app/(?:[^/]+/)?id[0-9]+/?")
+          ? uri.toString() : null;
+    } catch (IllegalArgumentException invalid) {
+      return null;
+    }
   }
 }

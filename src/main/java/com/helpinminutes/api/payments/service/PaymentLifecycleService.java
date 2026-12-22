@@ -110,8 +110,16 @@ public class PaymentLifecycleService {
     }
   }
 
+  @org.springframework.beans.factory.annotation.Autowired
+  private LedgerService ledger;
+
   private void activateTask(UUID taskId) {
     TaskEntity task = tasks.findByIdForUpdate(taskId).orElse(null);
+    if (task != null && task.getStatus() == TaskStatus.COMPLETED
+        && task.getPaymentCollectionMode() == PaymentCollectionMode.PAY_AFTER_SERVICE) {
+      if (ledger != null) ledger.recordVerifiedPostpaidPayment(task);
+      return;
+    }
     if (task == null || task.getStatus() != TaskStatus.PAYMENT_PENDING) return;
     
     // Run AI safety check synchronously!

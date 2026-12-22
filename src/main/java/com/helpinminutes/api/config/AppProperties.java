@@ -82,8 +82,22 @@ public record AppProperties(
       String storeUrlBuyer,
       String storeUrlHelper,
       String storeUrlMediator,
-      String updateMessage
+      String updateMessage,
+      IosAppVersions ios
   ) {
+    public record IosAppVersions(String minBuyer, String minHelper, String latestBuyer,
+        String latestHelper, String storeUrlBuyer, String storeUrlHelper) {}
+
+    @ConstructorBinding
+    public AppVersions {}
+
+    public AppVersions(String minBuyer, String minHelper, String minMediator, String latestBuyer,
+        String latestHelper, String latestMediator, String storeUrlBuyer, String storeUrlHelper,
+        String storeUrlMediator, String updateMessage) {
+      this(minBuyer, minHelper, minMediator, latestBuyer, latestHelper, latestMediator,
+          storeUrlBuyer, storeUrlHelper, storeUrlMediator, updateMessage, null);
+    }
+
     public static AppVersions unconfigured() {
       return new AppVersions(null, null, null, null, null, null, null, null, null, null);
     }
@@ -102,8 +116,8 @@ public record AppProperties(
    *     collection. Off at launch: jobs are settled in cash or UPI between citizen
    *     and partner, and the partner confirms collection in-app. Turning this on
    *     with live keys re-enables the prepaid flow — no code changes needed.
-   * @param ledgerEnabled whether completed work books earning and commission
-   *     entries. Recording is safe with payouts off, and is what makes balances
+   * @param ledgerEnabled whether verified payment and fulfilled work book earning
+   *     and commission entries. Recording is safe with payouts off and makes balances
    *     correct and auditable the day they are.
    * @param payoutsEnabled whether partner payouts may actually be executed against
    *     RazorpayX. Off until the account exists and has been reconciled once.
@@ -119,6 +133,9 @@ public record AppProperties(
       @Min(0) @Max(5000) int commissionBps,
       @Min(0) long minPayoutPaise
   ) {
+    @ConstructorBinding
+    public Payments {}
+
     /** Older configurations set only onlineEnabled; keep them bootable. */
     public Payments(boolean onlineEnabled) {
       this(onlineEnabled, true, false, 1500, 10_000L);
@@ -205,6 +222,7 @@ public record AppProperties(
     public static final int DEFAULT_PULL_FEED_RADIUS_METERS = 15_000;
     public static final int DEFAULT_MAX_LIVE_OFFERS_PER_HELPER = 2;
 
+    @ConstructorBinding
     public Matching {
       waveRadiiMeters = waveRadiiMeters == null || waveRadiiMeters.isEmpty()
           ? DEFAULT_WAVE_RADII_METERS

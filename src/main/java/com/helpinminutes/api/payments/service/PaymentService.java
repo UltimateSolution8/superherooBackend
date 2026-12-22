@@ -82,6 +82,7 @@ public class PaymentService {
   private final TransactionTemplate tx;
   private final PaymentLifecycleService lifecycle;
   private final com.helpinminutes.api.config.AppProperties props;
+  private final LedgerService ledger;
 
   public PaymentService(
       PaymentRepository payments,
@@ -95,7 +96,8 @@ public class PaymentService {
       ObjectMapper objectMapper,
       PlatformTransactionManager transactionManager,
       PaymentLifecycleService lifecycle,
-      com.helpinminutes.api.config.AppProperties props) {
+      com.helpinminutes.api.config.AppProperties props,
+      LedgerService ledger) {
     this.payments = payments;
     this.attempts = attempts;
     this.webhookEvents = webhookEvents;
@@ -108,6 +110,7 @@ public class PaymentService {
     this.tx = new TransactionTemplate(transactionManager);
     this.lifecycle = lifecycle;
     this.props = props;
+    this.ledger = ledger;
   }
 
   public CreateOrderResponse createTaskOrder(UUID buyerId, UserRole role, UUID taskId, String rawIdempotencyKey) {
@@ -268,6 +271,7 @@ public class PaymentService {
       payment.setReceipt(receipt(taskId, payment.getId()));
       payment.setIdempotencyKey("direct:" + taskId);
       payments.saveAndFlush(payment);
+      ledger.recordDirectPayment(task);
       return toResponse(payment, task.getTitle());
     });
   }

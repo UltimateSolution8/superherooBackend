@@ -57,11 +57,12 @@ public class AppVersionGateFilter extends OncePerRequestFilter {
       throws ServletException, IOException {
     String clientVersion = request.getHeader(HEADER_VERSION);
     String variant = request.getHeader(HEADER_VARIANT);
+    String platform = request.getHeader(HEADER_PLATFORM);
 
     if (clientVersion != null
         && !clientVersion.isBlank()
-        && versions.isBelowMinimum(variant, clientVersion)) {
-      AppVersionDtos.VersionPolicy policy = versions.policyFor(variant);
+        && versions.isBelowMinimum(platform, variant, clientVersion)) {
+      AppVersionDtos.VersionPolicy policy = versions.policyFor(platform, variant);
       response.setStatus(426);
       response.setContentType(MediaType.APPLICATION_JSON_VALUE);
       response

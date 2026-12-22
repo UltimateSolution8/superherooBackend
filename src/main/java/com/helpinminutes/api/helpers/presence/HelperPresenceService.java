@@ -378,6 +378,12 @@ public class HelperPresenceService {
       Long lastSeenEpochMs
   ) {}
 
+  public static boolean isFreshAndOnline(HelperState state, long staleAfterSeconds, long nowMs) {
+    if (state == null || !"1".equals(state.online()) || state.lastSeenEpochMs() == null) return false;
+    long ageMs = Math.max(0L, nowMs - state.lastSeenEpochMs());
+    return ageMs <= Math.max(10, staleAfterSeconds) * 1000L;
+  }
+
   private static String keyHelperState(UUID helperId) {
     return "him:helper:" + helperId + ":state";
   }

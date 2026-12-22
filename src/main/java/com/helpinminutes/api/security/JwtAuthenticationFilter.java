@@ -14,9 +14,11 @@ import org.springframework.web.filter.OncePerRequestFilter;
 
 public class JwtAuthenticationFilter extends OncePerRequestFilter {
   private final JwtService jwtService;
+  private final TokenRevocationCache revocationCache;
 
-  public JwtAuthenticationFilter(JwtService jwtService) {
+  public JwtAuthenticationFilter(JwtService jwtService, TokenRevocationCache revocationCache) {
     this.jwtService = jwtService;
+    this.revocationCache = revocationCache;
   }
 
   @Override
@@ -28,12 +30,15 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     if (auth != null && auth.startsWith("Bearer ")) {
       String token = auth.substring("Bearer ".length()).trim();
       try {
-        UserPrincipal principal = jwtService.parseAccessToken(token);
-        var authorities = List.of(new SimpleGrantedAuthority("ROLE_" + principal.role().name()));
-        var authentication = new UsernamePasswordAuthenticationToken(principal, null, authorities);
-        SecurityContextHolder.getContext().setAuthentication(authentication);
+        JwtService.ParsedAccessToken parsed = jwtService.parseAccessTokenClaims(token);
+        UserPrincipal principal = parsed.principal();
+        if (revocationCache == null || !revocationCache.isRevoked(principal.userId(), parsed.issuedAt())) {
+          var authorities = List.of(new SimpleGrantedAuthority("ROLE_" + principal.role().name()));
+          var authentication = new UsernamePasswordAuthenticationToken(principal, null, authorities);
+          SecurityContextHolder.getContext().setAuthentication(authentication);
+        }
       } catch (Exception ignored) {
-        // Invalid tokens are treated as unauthenticated.
+        // Invalid or revoked tokens are treated as unauthenticated.
       }
     }
 

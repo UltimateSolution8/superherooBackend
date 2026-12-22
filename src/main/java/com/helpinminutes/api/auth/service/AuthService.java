@@ -156,6 +156,10 @@ public class AuthService {
 
     UserEntity user = users.findById(subject.userId())
         .orElseThrow(() -> new BadRequestException("User not found"));
+    if (user.getStatus() != UserStatus.ACTIVE) {
+      refreshTokens.revokeAllByUserId(user.getId(), now);
+      throw new BadRequestException("User is not active");
+    }
 
     String newAccess = jwt.createAccessToken(user);
     String newRefresh = jwt.createRefreshToken(user);
@@ -287,6 +291,9 @@ public class AuthService {
     UserEntity user = users.findByEmail(em).orElseThrow(() -> new BadRequestException("Account not found"));
     if (!emailVerificationService.verifyEmailOtp(em, otpCode)) {
       throw new BadRequestException("Invalid verification code");
+    }
+    if (user.getStatus() != UserStatus.ACTIVE) {
+      throw new BadRequestException("User is not active");
     }
     user.setEmailVerified(true);
     users.save(user);

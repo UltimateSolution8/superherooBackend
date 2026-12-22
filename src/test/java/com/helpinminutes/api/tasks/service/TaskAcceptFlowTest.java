@@ -14,6 +14,7 @@ import com.helpinminutes.api.batches.repo.BookingBatchItemRepository;
 import com.helpinminutes.api.batches.repo.BookingBatchRepository;
 import com.helpinminutes.api.config.TestAppProperties;
 import com.helpinminutes.api.errors.ConflictException;
+import com.helpinminutes.api.errors.ForbiddenException;
 import com.helpinminutes.api.helpers.model.HelperKycStatus;
 import com.helpinminutes.api.helpers.model.HelperProfileEntity;
 import com.helpinminutes.api.helpers.presence.HelperPresenceService;
@@ -35,6 +36,7 @@ import com.helpinminutes.api.tasks.repo.TaskOfferRepository;
 import com.helpinminutes.api.tasks.repo.TaskRepository;
 import com.helpinminutes.api.users.model.UserEntity;
 import com.helpinminutes.api.users.model.UserRole;
+import com.helpinminutes.api.users.model.UserStatus;
 import com.helpinminutes.api.users.repo.UserRepository;
 import java.time.Instant;
 import java.util.Optional;
@@ -56,6 +58,7 @@ class TaskAcceptFlowTest {
   private UUID buyerId;
   private TaskEntity task;
   private HelperProfileEntity profile;
+  private HelperPresenceService presence;
 
   @BeforeEach
   void setUp() {
@@ -67,13 +70,14 @@ class TaskAcceptFlowTest {
     notifications = mock(NotificationQueueService.class);
     payments = mock(PaymentLifecycleService.class);
     mapper = mock(TaskMapper.class);
+    presence = mock(HelperPresenceService.class);
     service = new TaskService(
         tasks,
         offers,
         mock(MatchingService.class),
         realtime,
         mock(SupabaseStorageService.class),
-        mock(HelperPresenceService.class),
+        presence,
         TestAppProperties.defaults(),
         users,
         profiles,
@@ -93,6 +97,7 @@ class TaskAcceptFlowTest {
     UserEntity helper = new UserEntity();
     helper.setId(helperId);
     helper.setRole(UserRole.HELPER);
+    helper.setStatus(UserStatus.ACTIVE);
     helper.setEmailVerified(true);
     profile = new HelperProfileEntity();
     profile.setUserId(helperId);
@@ -119,13 +124,29 @@ class TaskAcceptFlowTest {
     offer.setExpiresAt(Instant.now().plusSeconds(60));
 
     when(users.findByIdForUpdate(helperId)).thenReturn(Optional.of(helper));
+    when(presence.getHelperState(helperId)).thenReturn(new HelperPresenceService.HelperState(
+        17.385, 78.4867, "", "1", Instant.now().toEpochMilli()));
     when(profiles.findById(helperId)).thenReturn(Optional.of(profile));
-    when(tasks.findById(task.getId())).thenReturn(Optional.of(task));
+    when(tasks.findByIdForUpdate(task.getId())).thenReturn(Optional.of(task));
     when(tasks.existsByAssignedHelperIdAndStatusIn(eq(helperId), any())).thenReturn(false);
     when(offers.findByTaskIdAndHelperId(task.getId(), helperId)).thenReturn(Optional.of(offer));
     when(offers.respond(eq(task.getId()), eq(helperId), eq(TaskOfferStatus.OFFERED),
         eq(TaskOfferStatus.ACCEPTED), any())).thenReturn(1);
     when(mapper.toResponse(task, false)).thenReturn(mock(TaskResponse.class));
+  }
+
+  @Test
+  void anOfferAloneCannotChangeTheTaskStatus() {
+    assertThrows(ForbiddenException.class, () -> service.updateStatusAsHelper(helperId, task.getId(), TaskStatus.ARRIVED, null));
+    assertEquals(TaskStatus.SEARCHING, task.getStatus());
+  }
+
+  @Test
+  void aPreviouslyOfferedPartnerCannotAcceptAfterGoingOffline() {
+    when(presence.getHelperState(helperId)).thenReturn(new HelperPresenceService.HelperState(
+        17.385, 78.4867, "", "0", Instant.now().toEpochMilli()));
+    assertThrows(ForbiddenException.class, () -> service.acceptTask(helperId, task.getId()));
+    verify(offers, never()).respond(any(), any(), any(), any(), any());
   }
 
   @Test

@@ -61,6 +61,12 @@ class MatchingServiceTest {
 
   @BeforeEach
   void setUp() {
+    // Unit fixtures describe KYC using the same profiles that the scorer sees.
+    // The real eligibility query also checks active account/verified email.
+    org.mockito.Mockito.lenient().when(helperProfiles.findOfferEligibleIds(any())).thenAnswer(call ->
+        helperProfiles.findAllById(call.getArgument(0)).stream()
+            .filter(profile -> profile.getKycStatus() == HelperKycStatus.APPROVED)
+            .map(HelperProfileEntity::getUserId).toList());
     AppProperties properties = new AppProperties(
         "test",
         new AppProperties.Jwt(

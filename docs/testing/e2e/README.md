@@ -3,7 +3,17 @@
 Run against a **local or staging** stack, never production — both create and
 cancel real tasks.
 
-## Setup
+## Current release-readiness smoke
+
+Use JDK 21, install `Realtime` dependencies with `npm ci`, run `mvn package` from `Backend`, then run:
+
+```sh
+READINESS_NO_MATCH=1 bash docs/testing/e2e/run-readiness.sh
+```
+
+Add `READINESS_LOAD=1` for the loopback-only capacity profile or `READINESS_RAZORPAY_TEST=1` with explicit sandbox-only credentials. See [the readiness report](../../PRODUCTION_READINESS.md) for results and limitations. OTPs are not returned by the current API; the harness reads only its isolated fixture Redis.
+
+## Legacy fixture setup
 
 ```bash
 createdb him_e2e && psql -d him_e2e -c "CREATE EXTENSION IF NOT EXISTS pgcrypto;"

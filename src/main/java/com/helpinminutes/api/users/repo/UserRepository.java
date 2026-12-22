@@ -29,4 +29,7 @@ public interface UserRepository extends JpaRepository<UserEntity, UUID> {
   @Lock(LockModeType.PESSIMISTIC_WRITE)
   @Query("select u from UserEntity u where u.id = :userId")
   Optional<UserEntity> findByIdForUpdate(@Param("userId") UUID userId);
+
+  @Query("select u from UserEntity u where u.tokenRevokedAt is not null and u.tokenRevokedAt >= :since")
+  List<UserEntity> findRecentlyRevoked(@Param("since") java.time.Instant since);
 }

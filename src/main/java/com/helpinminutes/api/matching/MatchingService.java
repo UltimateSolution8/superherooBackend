@@ -3,7 +3,6 @@ package com.helpinminutes.api.matching;
 import com.helpinminutes.api.common.GeoUtils;
 import com.helpinminutes.api.config.AppProperties;
 import com.helpinminutes.api.geo.GeoProviderChain;
-import com.helpinminutes.api.helpers.model.HelperKycStatus;
 import com.helpinminutes.api.helpers.model.HelperProfileEntity;
 import com.helpinminutes.api.helpers.presence.HelperPresenceService;
 import com.helpinminutes.api.helpers.repo.HelperProfileRepository;
@@ -437,12 +436,8 @@ public class MatchingService {
   }
 
   private boolean isEligibleOnlineHelper(HelperPresenceService.HelperState state) {
-    if (state == null || !"1".equals(state.online()) || state.lastSeenEpochMs() == null) {
-      return false;
-    }
-    long staleMs = Math.max(10, props.matching().helperStaleAfterSeconds()) * 1000L;
-    long ageMs = Math.max(0L, Instant.now().toEpochMilli() - state.lastSeenEpochMs());
-    return ageMs <= staleMs;
+    return HelperPresenceService.isFreshAndOnline(state, props.matching().helperStaleAfterSeconds(),
+        Instant.now().toEpochMilli());
   }
 
   private static double approximateCoordinate(double value) {
@@ -465,10 +460,7 @@ public class MatchingService {
     if (candidates.isEmpty()) {
       return Set.of();
     }
-    Set<UUID> approved = helperProfiles.findAllById(candidates).stream()
-        .filter(profile -> profile.getKycStatus() == HelperKycStatus.APPROVED)
-        .map(HelperProfileEntity::getUserId)
-        .collect(Collectors.toSet());
+    Set<UUID> approved = new HashSet<>(helperProfiles.findOfferEligibleIds(candidates));
     if (approved.isEmpty()) {
       return Set.of();
     }

@@ -299,6 +299,13 @@ app:
     store-url-helper: ${APP_STORE_URL_HELPER:}
     store-url-mediator: ${APP_STORE_URL_MEDIATOR:}
     update-message: ${APP_UPDATE_MESSAGE:}
+    ios:
+      min-buyer: ${APP_IOS_MIN_VERSION_BUYER:}
+      min-helper: ${APP_IOS_MIN_VERSION_HELPER:}
+      latest-buyer: ${APP_IOS_LATEST_VERSION_BUYER:}
+      latest-helper: ${APP_IOS_LATEST_VERSION_HELPER:}
+      store-url-buyer: ${APP_IOS_STORE_URL_BUYER:}
+      store-url-helper: ${APP_IOS_STORE_URL_HELPER:}
 
   matching:
     h3-resolution: ${MATCH_H3_RESOLUTION:9}

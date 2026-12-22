@@ -22,6 +22,7 @@ import com.helpinminutes.api.tasks.model.TaskEntity;
 import com.helpinminutes.api.tasks.model.TaskSelfieStage;
 import com.helpinminutes.api.tasks.service.TaskMapper;
 import com.helpinminutes.api.tasks.service.TaskService;
+import com.helpinminutes.api.tasks.service.BookingCreationService;
 import com.helpinminutes.api.tasks.service.CrewSchedulingPolicy;
 import com.helpinminutes.api.users.model.UserRole;
 import jakarta.validation.Valid;
@@ -35,6 +36,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
@@ -48,27 +50,26 @@ public class TaskController {
   private final TaskMapper taskMapper;
   private final BookingBatchService batches;
   private final HelperService helpers;
+  private final BookingCreationService bookingCreation;
 
-  public TaskController(TaskService tasks, TaskMapper taskMapper, BookingBatchService batches, HelperService helpers) {
+  public TaskController(TaskService tasks, TaskMapper taskMapper, BookingBatchService batches, HelperService helpers,
+      BookingCreationService bookingCreation) {
     this.tasks = tasks;
     this.taskMapper = taskMapper;
     this.batches = batches;
     this.helpers = helpers;
+    this.bookingCreation = bookingCreation;
   }
 
   @PostMapping
   public CreateTaskResponse create(
       @AuthenticationPrincipal UserPrincipal principal,
+      @RequestHeader(name = "Idempotency-Key", required = false) String idempotencyKey,
       @Valid @RequestBody CreateTaskRequest req) {
     if (principal.role() != UserRole.BUYER) {
       throw new ForbiddenException("Only buyers can create tasks");
     }
-    CrewSchedulingPolicy.validate(1, req.scheduledAt(), java.time.Instant.now());
-    if (req.scheduledAt() != null && req.scheduledAt().isAfter(java.time.Instant.now().plus(java.time.Duration.ofDays(7)))) {
-      throw new BadRequestException("Tasks can be scheduled at most 7 days in advance");
-    }
-    var result = tasks.createTask(principal.userId(), req);
-    return new CreateTaskResponse(result.taskId(), result.offeredTo());
+    return bookingCreation.create(principal.userId(), idempotencyKey, req);
   }
 
   @PostMapping("/recurring")
