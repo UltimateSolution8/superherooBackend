@@ -10,6 +10,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -44,17 +45,22 @@ public class BookingCreationService {
     if (key == null) return createNew(buyerId, request);
     if (!KEY.matcher(key).matches()) throw new BadRequestException("Invalid Idempotency-Key header");
     byte[] fingerprint = fingerprint(request);
+    String fingerprintHex = HexFormat.of().formatHex(fingerprint);
     // A competing insert waits for the first transaction to commit or roll back.
     // At READ COMMITTED, the next query sees the committed task ID after conflict.
+    // Encode/decode bytea as hex so inserts and reads work cleanly under both
+    // extended and simple query modes (e.g. Supabase transaction pooler).
     int inserted = jdbc.update("""
-        INSERT INTO booking_requests (buyer_id, request_key, fingerprint) VALUES (?, ?, ?)
+        INSERT INTO booking_requests (buyer_id, request_key, fingerprint) VALUES (?, ?, decode(?, 'hex'))
         ON CONFLICT (buyer_id, request_key) DO NOTHING
-        """, buyerId, key, fingerprint);
+        """, buyerId, key, fingerprintHex);
     if (inserted == 0) {
       return jdbc.queryForObject("""
-          SELECT fingerprint, task_id FROM booking_requests WHERE buyer_id = ? AND request_key = ?
+          SELECT encode(fingerprint, 'hex') AS fingerprint_hex, task_id FROM booking_requests WHERE buyer_id = ? AND request_key = ?
           """, (rs, row) -> {
-        if (!MessageDigest.isEqual(fingerprint, rs.getBytes("fingerprint"))) {
+        String existingHex = rs.getString("fingerprint_hex");
+        byte[] existing = existingHex == null ? new byte[0] : HexFormat.of().parseHex(existingHex);
+        if (!MessageDigest.isEqual(fingerprint, existing)) {
           throw new ConflictException("Booking request key was already used for different details");
         }
         UUID taskId = rs.getObject("task_id", UUID.class);
